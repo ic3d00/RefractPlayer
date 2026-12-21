@@ -6,6 +6,8 @@ A fast video player and converter for Windows, written in Rust, in a window of l
 
 **[Download for Windows](https://github.com/ic3d00/RefractPlayer/releases/latest)**: unzip anywhere and run `RefractPlayer.exe`. Nothing to install.
 
+Or with winget: `winget install IC3D.RefractPlayer`
+
 [![Downloads](https://img.shields.io/github/downloads/ic3d00/RefractPlayer/total?label=downloads&color=3b82f6)](https://github.com/ic3d00/RefractPlayer/releases) [![Latest release](https://img.shields.io/github/v/release/ic3d00/RefractPlayer?label=release&color=7c3aed)](https://github.com/ic3d00/RefractPlayer/releases/latest) [![Stars](https://img.shields.io/github/stars/ic3d00/RefractPlayer?style=flat&color=eab308)](https://github.com/ic3d00/RefractPlayer/stargazers) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/guilhermeru)
 
 - **Plays practically everything.** MP4, MKV, WebM, AVI, MOV, WMV, FLV, TS, ProRes, AV1, HEVC, VP9 and the rest, plus audio files. Decoding runs on the GPU when it can. Playback is done by [libmpv](https://mpv.io), which has FFmpeg inside.
@@ -21,6 +23,7 @@ The gear in the title bar opens Settings:
 - **Hardware decoding**: decode on the graphics card (on by default). Turn it off if a video shows glitches.
 - **Resume where I left off**: reopens a video where you stopped it (on by default).
 - **Loop** and **Always on top**.
+- **Check for updates**: once a day RefractPlayer asks GitHub for the latest release (on by default). That request is the only one it makes, and nothing about you or your videos goes with it. When there is a new version, a button in the title bar downloads it, checks its SHA-256 against the one GitHub publishes and installs it; a restart finishes. A copy installed with winget leaves updates to `winget upgrade`.
 - **Set as default**: registers RefractPlayer with Windows for video and audio files and opens the Default apps page, where you click *Set default*. Windows does not let any program make itself the default without that click.
 
 For installers and scripts: `RefractPlayer.exe --register` registers the file types silently, and `--unregister` removes them.

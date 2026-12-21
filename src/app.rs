@@ -3,6 +3,7 @@
 
 use crate::convert::{self, HwEncoders, Job, PRESETS, QUALITIES, Status};
 use crate::style::{self, ACCENT, BG, DANGER, DIM, OK, TEXT, icon};
+use crate::update::{self, Install, Updater};
 use crate::{glass, mpv, win};
 use eframe::egui::{
     self, Align2, Color32, CursorIcon, Id, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, ViewportCommand, pos2, vec2,
@@ -27,6 +28,7 @@ struct Settings {
     resume: bool,
     looping: bool,
     on_top: bool,
+    updates: bool,
 }
 
 impl Settings {
@@ -44,14 +46,15 @@ impl Settings {
             resume: get("resume").is_none_or(|v| v != "false"),
             looping: get("loop").is_some_and(|v| v == "true"),
             on_top: get("on_top").is_some_and(|v| v == "true"),
+            updates: get("updates").is_none_or(|v| v != "false"),
         }
     }
     fn save(&self) {
         let _ = std::fs::write(
             Self::path(),
             format!(
-                "volume={:.0}\nmuted={}\nhwdec={}\nresume={}\nloop={}\non_top={}\n",
-                self.volume, self.muted, self.hwdec, self.resume, self.looping, self.on_top
+                "volume={:.0}\nmuted={}\nhwdec={}\nresume={}\nloop={}\non_top={}\nupdates={}\n",
+                self.volume, self.muted, self.hwdec, self.resume, self.looping, self.on_top, self.updates
             ),
         );
     }
@@ -108,6 +111,10 @@ pub struct App {
     zoom: f64,
     pan: (f64, f64),
     rounded: bool,
+    updater: Updater,
+    /// the first update check waits until start-up is over
+    update_checked: bool,
+    update_failed_seen: bool,
 }
 
 /// mpv started before the main window: the hidden video window it draws into and the file it is
@@ -234,7 +241,12 @@ impl App {
             zoom: 0.0,
             pan: (0.0, 0.0),
             rounded: false,
+            updater: Updater::new(),
+            // tests never ask GitHub
+            update_checked: selftest || std::env::var_os("REFRACTPLAYER_CAPTURE").is_some(),
+            update_failed_seen: false,
         };
+        cc.egui_ctx.request_repaint_after(std::time::Duration::from_secs(5));
         if app.settings.on_top {
             cc.egui_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
         }
@@ -370,6 +382,8 @@ impl eframe::App for App {
     /// (seconds after start : logical x,y) through egui's own input, so UI tests need no real mouse.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Some(spec) = std::env::var_os("REFRACTPLAYER_TEST_CLICKS") else { return };
+        // an idle window draws no frames, and the clicks only land on a frame
+        _ctx.request_repaint_after(std::time::Duration::from_millis(100));
         let t = crate::STARTED.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
         // a drag runs over 2 s: press, move a little every frame, release
         if let Some((a, b, t0)) = self.test_drag {
@@ -438,6 +452,26 @@ impl eframe::App for App {
         }
         self.glass.tick(fullscreen);
         let glass_on = self.glass.running();
+        if !self.update_checked {
+            if now > 5.0 {
+                self.update_checked = true;
+                if self.settings.updates {
+                    self.updater.check(&ctx, false);
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(5.1 - now));
+            }
+        }
+        match self.updater.state() {
+            update::State::Failed(msg) if !self.update_failed_seen => {
+                self.update_failed_seen = true;
+                if self.settings_open || msg.contains("install") {
+                    self.toast(now, msg);
+                }
+            }
+            update::State::Failed(_) => {}
+            _ => self.update_failed_seen = false,
+        }
 
         // ---------------------------------------------------------------- events
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
@@ -780,6 +814,43 @@ impl App {
         }
     }
 
+    /// The update pill and the settings button: install, or say how this copy updates.
+    fn update_clicked(&mut self, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        match self.updater.state() {
+            update::State::Available(_) => match self.updater.install {
+                Install::Folder => self.updater.install(ctx),
+                Install::Winget => self.toast(now, "Installed with winget: run  winget upgrade RefractPlayer"),
+                Install::ReadOnly => {
+                    let _ = std::process::Command::new("explorer").arg(update::RELEASES).spawn();
+                }
+            },
+            update::State::Ready(_) => self.restart(ctx),
+            _ => {}
+        }
+    }
+
+    /// Starts the new version on the same file (it resumes there) and closes this one.
+    fn restart(&mut self, ctx: &egui::Context) {
+        self.remember_position();
+        self.settings.save();
+        // the running exe has been renamed to *.old by now: start the one under the real name
+        let Some(exe) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("RefractPlayer.exe"))) else { return };
+        let mut cmd = std::process::Command::new(exe);
+        // keep the window where it was placed (--at), then the open file
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(i) = args.iter().position(|a| a == "--at") {
+            cmd.args(&args[i..(i + 2).min(args.len())]);
+        }
+        if let Some(f) = &self.file {
+            cmd.arg(f);
+        }
+        match cmd.spawn() {
+            Ok(_) => ctx.send_viewport_cmd(ViewportCommand::Close),
+            Err(e) => log::error!("restart: {e}"),
+        }
+    }
+
     fn open_converter(&mut self) {
         self.settings_open = false;
         self.convert.open = true;
@@ -851,8 +922,29 @@ impl App {
                 self.open(&ctx, f);
             }
         }
+        // an update, when there is one
+        let mut drag_end = open.left() - 4.0;
+        let label = match self.updater.state() {
+            update::State::Available(r) => Some((icon::DOWNLOAD, format!("Update to {}", r.version), true)),
+            update::State::Downloading { done, total, .. } if total > 0 => {
+                Some((icon::DOWNLOAD, format!("Updating {}%", (done * 100 / total).min(99)), false))
+            }
+            update::State::Downloading { .. } => Some((icon::DOWNLOAD, "Updating".to_owned(), false)),
+            update::State::Ready(_) => Some((icon::REFRESH, "Restart to update".to_owned(), true)),
+            _ => None,
+        };
+        if let Some((glyph, text, primary)) = label {
+            let w = p.layout_no_wrap(text.clone(), style::font(13.5), TEXT).size().x + 46.0;
+            let r = Rect::from_min_size(pos2(open.left() - 8.0 - w, rect.center().y - 14.0), vec2(w, 28.0));
+            if r.left() > x + 40.0 {
+                drag_end = r.left() - 4.0;
+                if pill(ui, r, "t-update", glyph, &text, primary).clicked() {
+                    self.update_clicked(&ctx);
+                }
+            }
+        }
         // drag the window by the rest of the bar
-        let drag = Rect::from_min_max(rect.left_top(), pos2(open.left() - 4.0, rect.bottom()));
+        let drag = Rect::from_min_max(rect.left_top(), pos2(drag_end, rect.bottom()));
         let resp = ui.interact(drag, Id::new("drag"), Sense::click_and_drag());
         if resp.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!maximized));
@@ -1268,7 +1360,7 @@ impl App {
 
     fn settings_panel(&mut self, ui: &mut Ui, screen: Rect, now: f64) {
         let ctx = ui.ctx().clone();
-        let size = vec2(560.0_f32.min(screen.width() - 40.0), 520.0_f32.min(screen.height() - 40.0));
+        let size = vec2(560.0_f32.min(screen.width() - 40.0), 590.0_f32.min(screen.height() - 40.0));
         let card = Rect::from_center_size(screen.center(), size);
         let mut close = false;
         let mut toast: Option<String> = None;
@@ -1299,12 +1391,17 @@ impl App {
             } else {
                 "Frosted glass behind the window. Off starts faster and uses less of the graphics card."
             };
-            let rows: [(&str, &str, bool); 5] = [
+            let update_note = match self.updater.install {
+                Install::Winget => "Asks GitHub once a day for a newer version. Installed with winget, so winget updates it.",
+                _ => "Asks GitHub once a day for a newer version. Nothing about you is sent.",
+            };
+            let rows: [(&str, &str, bool); 6] = [
                 ("Glass window", glass_note, glass_on),
                 ("Hardware decoding", "Decode on the graphics card. Turn off if a video shows glitches.", self.settings.hwdec),
                 ("Resume where I left off", "Reopen a video at the spot where you stopped it.", self.settings.resume),
                 ("Loop", "Play the video again from the start when it ends.", self.settings.looping),
                 ("Always on top", "Keep the player above other windows.", self.settings.on_top),
+                ("Check for updates", update_note, self.settings.updates),
             ];
             for (i, (title, note, on)) in rows.into_iter().enumerate() {
                 let row = Rect::from_min_max(pos2(left - 10.0, y), pos2(right + 10.0, y + 58.0));
@@ -1330,6 +1427,7 @@ impl App {
                         1 => self.settings.hwdec = on,
                         2 => self.settings.resume = on,
                         3 => self.settings.looping = on,
+                        5 => self.settings.updates = on,
                         _ => {
                             self.settings.on_top = on;
                             let level = if on { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -1366,8 +1464,32 @@ impl App {
                     }
                 }
             }
-            let v = format!("RefractPlayer {}  ·  github.com/ic3d00/RefractPlayer", env!("CARGO_PKG_VERSION"));
-            p.text(pos2(card.center().x, card.bottom() - 22.0), Align2::CENTER_CENTER, v, style::font(12.0), DIM);
+            // version and updates
+            let yb = card.bottom() - 30.0;
+            let status = match self.updater.state() {
+                update::State::Idle => String::new(),
+                update::State::Checking => "  ·  checking for updates".into(),
+                update::State::UpToDate => "  ·  up to date".into(),
+                update::State::Available(r) => format!("  ·  {} is out", r.version),
+                update::State::Downloading { version, .. } => format!("  ·  downloading {version}"),
+                update::State::Ready(v) => format!("  ·  {v} installed, restart to use it"),
+                update::State::Failed(m) => format!("  ·  {}", m.to_lowercase()),
+            };
+            let v = format!("RefractPlayer {}{status}", env!("CARGO_PKG_VERSION"));
+            p.text(pos2(left, yb), Align2::LEFT_CENTER, v, style::font(12.5), DIM);
+            let (glyph, text) = match self.updater.state() {
+                update::State::Available(_) => (icon::DOWNLOAD, "Update"),
+                update::State::Ready(_) => (icon::REFRESH, "Restart"),
+                _ => (icon::REFRESH, "Check now"),
+            };
+            let btn = Rect::from_min_size(pos2(right - 132.0, yb - 15.0), vec2(132.0, 30.0));
+            let busy = matches!(self.updater.state(), update::State::Checking | update::State::Downloading { .. });
+            if pill(ui, btn, "set-update", glyph, text, false).clicked() && !busy {
+                match self.updater.state() {
+                    update::State::Available(_) | update::State::Ready(_) => self.update_clicked(&ctx),
+                    _ => self.updater.check(&ctx, true),
+                }
+            }
         });
         if let Some(t) = toast {
             self.toast(now, t);

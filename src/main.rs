@@ -7,6 +7,7 @@ mod convert;
 mod glass;
 mod mpv;
 mod style;
+mod update;
 mod win;
 
 use std::io::Write;
@@ -154,6 +155,8 @@ fn main() {
         convert_test(args.get(i + 1).map(PathBuf::from));
         return;
     }
+    // what the last update left behind (old exe and DLL, the download), off the start-up path
+    std::thread::spawn(update::clean_up);
     log::info!("RefractPlayer {} starting, file {:?}, glass {glass}", env!("CARGO_PKG_VERSION"), file);
 
     let mut viewport = eframe::egui::ViewportBuilder::default()
