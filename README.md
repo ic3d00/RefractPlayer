@@ -6,7 +6,7 @@ A fast video player and converter for Windows, written in Rust, in a window of l
 
 **[Download for Windows](https://github.com/ic3d00/RefractPlayer/releases/latest)**: unzip anywhere and run `RefractPlayer.exe`. Nothing to install.
 
-[![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/guilhermeru)
+[![Downloads](https://img.shields.io/github/downloads/ic3d00/RefractPlayer/total?label=downloads&color=3b82f6)](https://github.com/ic3d00/RefractPlayer/releases) [![Latest release](https://img.shields.io/github/v/release/ic3d00/RefractPlayer?label=release&color=7c3aed)](https://github.com/ic3d00/RefractPlayer/releases/latest) [![Stars](https://img.shields.io/github/stars/ic3d00/RefractPlayer?style=flat&color=eab308)](https://github.com/ic3d00/RefractPlayer/stargazers) [![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/guilhermeru)
 
 - **Plays practically everything.** MP4, MKV, WebM, AVI, MOV, WMV, FLV, TS, ProRes, AV1, HEVC, VP9 and the rest, plus audio files. Decoding runs on the GPU when it can. Playback is done by [libmpv](https://mpv.io), which has FFmpeg inside.
 - **Opens in a blink.** No store app or media library is started first. The window appears and the first frame follows.
