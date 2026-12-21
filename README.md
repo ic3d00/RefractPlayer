@@ -6,6 +6,8 @@ A fast video player and converter for Windows, written in Rust, in a window of l
 
 **[Download for Windows](https://github.com/ic3d00/RefractPlayer/releases/latest)**: unzip anywhere and run `RefractPlayer.exe`. Nothing to install.
 
+[![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-support-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/guilhermeru)
+
 - **Plays practically everything.** MP4, MKV, WebM, AVI, MOV, WMV, FLV, TS, ProRes, AV1, HEVC, VP9 and the rest, plus audio files. Decoding runs on the GPU when it can. Playback is done by [libmpv](https://mpv.io), which has FFmpeg inside.
 - **Opens in a blink.** No store app or media library is started first. The window appears and the first frame follows.
 - **Built-in converter.** MP4 (H.264, HEVC, AV1), WebM, MKV and MP4 remux, GIF, MP3, M4A, FLAC and WAV. It uses the AMD, NVIDIA or Intel GPU encoder when that works on the PC, and runs at low priority so games and other work stay smooth.
@@ -67,3 +69,7 @@ wgpu normally puts its own visual behind the child windows, so `vendor/wgpu-hal`
 ## Licences
 
 RefractPlayer's own code is MIT (see `LICENSE`). `vendor/rf-glass` is MIT, from rustyfiles. `vendor/wgpu-hal` is MIT or Apache-2.0, from wgpu. The mpv and FFmpeg builds named above are GPL. Anyone who distributes RefractPlayer bundled with those builds must follow the GPL for the bundle.
+
+## Support
+
+RefractPlayer is free and stays free. If it saves you time, you can [buy me a coffee](https://buymeacoffee.com/guilhermeru).
