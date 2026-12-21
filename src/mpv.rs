@@ -1,0 +1,257 @@
+//! libmpv, loaded at run time from `libmpv-2.dll` next to the program. mpv (with FFmpeg inside it)
+//! opens practically every audio and video format and decodes on the GPU; it draws straight into
+//! a child window that RefractPlayer places where the picture goes.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+
+const FMT_FLAG: c_int = 3;
+const FMT_INT64: c_int = 4;
+const FMT_DOUBLE: c_int = 5;
+
+const EV_NONE: c_int = 0;
+const EV_SHUTDOWN: c_int = 1;
+const EV_END_FILE: c_int = 7;
+const EV_FILE_LOADED: c_int = 8;
+
+#[repr(C)]
+struct RawEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+#[repr(C)]
+struct RawEndFile {
+    reason: c_int,
+    error: c_int,
+}
+
+type Handle = *mut c_void;
+
+struct Api {
+    create: unsafe extern "C" fn() -> Handle,
+    initialize: unsafe extern "C" fn(Handle) -> c_int,
+    set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
+    command: unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int,
+    get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
+    set_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
+    get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
+    free: unsafe extern "C" fn(*mut c_void),
+    wait_event: unsafe extern "C" fn(Handle, f64) -> *mut RawEvent,
+    terminate_destroy: unsafe extern "C" fn(Handle),
+    error_string: unsafe extern "C" fn(c_int) -> *const c_char,
+}
+
+pub enum Event {
+    FileLoaded,
+    /// playback of a file stopped; `error` holds mpv's reason when it could not be played
+    EndFile { eof: bool, error: Option<String> },
+}
+
+pub struct Mpv {
+    api: Api,
+    handle: Handle,
+    _lib: libloading::Library,
+}
+
+// SAFETY: libmpv's client API is thread-safe; the handle is only used from the UI thread anyway.
+unsafe impl Send for Mpv {}
+
+/// Where libmpv-2.dll is looked for: next to the program, then in an `mpv` folder beside it.
+pub fn library_candidates() -> Vec<PathBuf> {
+    let dir = crate::exe_dir();
+    vec![dir.join("libmpv-2.dll"), dir.join("mpv").join("libmpv-2.dll"), PathBuf::from("libmpv-2.dll")]
+}
+
+impl Mpv {
+    /// Load libmpv and start a player that draws into the window `wid`.
+    pub fn new(wid: isize, volume: f64) -> Result<Self, String> {
+        let mut last = String::from("libmpv-2.dll not found");
+        let lib = library_candidates().into_iter().find_map(|p| {
+            // SAFETY: loading libmpv runs only its own initialisers.
+            match unsafe { libloading::Library::new(&p) } {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    last = format!("{}: {e}", p.display());
+                    None
+                }
+            }
+        });
+        let lib = lib.ok_or(last)?;
+        // SAFETY: the signatures follow mpv/client.h (client API 2.x).
+        let api = unsafe {
+            macro_rules! sym {
+                ($name:literal) => {
+                    *lib.get(concat!($name, "\0").as_bytes()).map_err(|e| format!("{}: {e}", $name))?
+                };
+            }
+            Api {
+                create: sym!("mpv_create"),
+                initialize: sym!("mpv_initialize"),
+                set_option_string: sym!("mpv_set_option_string"),
+                command: sym!("mpv_command"),
+                get_property: sym!("mpv_get_property"),
+                set_property: sym!("mpv_set_property"),
+                get_property_string: sym!("mpv_get_property_string"),
+                free: sym!("mpv_free"),
+                wait_event: sym!("mpv_wait_event"),
+                terminate_destroy: sym!("mpv_terminate_destroy"),
+                error_string: sym!("mpv_error_string"),
+            }
+        };
+        // SAFETY: mpv_create has no preconditions; a null result means out of memory.
+        let handle = unsafe { (api.create)() };
+        if handle.is_null() {
+            return Err("mpv_create failed".into());
+        }
+        let mpv = Mpv { api, handle, _lib: lib };
+        let wid = wid.to_string();
+        let volume = format!("{volume:.0}");
+        let options: &[(&str, &str)] = &[
+            ("wid", &wid),
+            ("vo", "gpu-next"),
+            ("gpu-api", "d3d11"),
+            ("hwdec", "auto-safe"),
+            ("keep-open", "yes"),
+            ("idle", "yes"),
+            ("force-window", "no"),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("input-cursor", "no"),
+            ("cursor-autohide", "no"),
+            ("osc", "no"),
+            ("osd-level", "0"),
+            ("config", "no"),
+            ("terminal", "no"),
+            ("background-color", "#000000"),
+            ("volume", &volume),
+            ("volume-max", "150"),
+            ("screenshot-directory", "~~desktop/"),
+            ("sub-auto", "fuzzy"),
+            ("audio-file-auto", "fuzzy"),
+            ("ytdl", "no"),
+        ];
+        for (k, v) in options {
+            if let Err(e) = mpv.set_option(k, v) {
+                log::warn!("mpv option {k}={v}: {e}");
+            }
+        }
+        // SAFETY: a fresh handle, initialised once.
+        let rc = unsafe { (mpv.api.initialize)(mpv.handle) };
+        if rc < 0 {
+            return Err(format!("mpv_initialize: {}", mpv.err(rc)));
+        }
+        Ok(mpv)
+    }
+
+    fn err(&self, rc: c_int) -> String {
+        // SAFETY: mpv_error_string returns a static string for any code.
+        unsafe { CStr::from_ptr((self.api.error_string)(rc)) }.to_string_lossy().into_owned()
+    }
+
+    fn set_option(&self, name: &str, value: &str) -> Result<(), String> {
+        let (n, v) = (cstr(name), cstr(value));
+        // SAFETY: valid C strings for the duration of the call.
+        let rc = unsafe { (self.api.set_option_string)(self.handle, n.as_ptr(), v.as_ptr()) };
+        if rc < 0 { Err(self.err(rc)) } else { Ok(()) }
+    }
+
+    pub fn command(&self, args: &[&str]) -> Result<(), String> {
+        let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        // SAFETY: a null-terminated array of valid C strings that outlive the call.
+        let rc = unsafe { (self.api.command)(self.handle, ptrs.as_mut_ptr()) };
+        if rc < 0 { Err(self.err(rc)) } else { Ok(()) }
+    }
+
+    pub fn load(&self, path: &Path) -> Result<(), String> {
+        self.command(&["loadfile", &path.to_string_lossy(), "replace"])
+    }
+
+    pub fn get_f64(&self, name: &str) -> Option<f64> {
+        let n = cstr(name);
+        let mut v = 0f64;
+        // SAFETY: MPV_FORMAT_DOUBLE writes one f64 into `v`.
+        let rc = unsafe { (self.api.get_property)(self.handle, n.as_ptr(), FMT_DOUBLE, (&raw mut v).cast()) };
+        (rc >= 0).then_some(v)
+    }
+
+    pub fn get_i64(&self, name: &str) -> Option<i64> {
+        let n = cstr(name);
+        let mut v = 0i64;
+        // SAFETY: MPV_FORMAT_INT64 writes one i64 into `v`.
+        let rc = unsafe { (self.api.get_property)(self.handle, n.as_ptr(), FMT_INT64, (&raw mut v).cast()) };
+        (rc >= 0).then_some(v)
+    }
+
+    pub fn get_bool(&self, name: &str) -> Option<bool> {
+        let n = cstr(name);
+        let mut v: c_int = 0;
+        // SAFETY: MPV_FORMAT_FLAG writes one int into `v`.
+        let rc = unsafe { (self.api.get_property)(self.handle, n.as_ptr(), FMT_FLAG, (&raw mut v).cast()) };
+        (rc >= 0).then_some(v != 0)
+    }
+
+    pub fn get_string(&self, name: &str) -> Option<String> {
+        let n = cstr(name);
+        // SAFETY: the returned string is owned by us and released with mpv_free.
+        unsafe {
+            let p = (self.api.get_property_string)(self.handle, n.as_ptr());
+            if p.is_null() {
+                return None;
+            }
+            let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+            (self.api.free)(p.cast());
+            Some(s)
+        }
+    }
+
+    pub fn set_f64(&self, name: &str, mut v: f64) {
+        let n = cstr(name);
+        // SAFETY: MPV_FORMAT_DOUBLE reads one f64 from `v`.
+        unsafe { (self.api.set_property)(self.handle, n.as_ptr(), FMT_DOUBLE, (&raw mut v).cast()) };
+    }
+
+    pub fn set_bool(&self, name: &str, v: bool) {
+        let n = cstr(name);
+        let mut v: c_int = v.into();
+        // SAFETY: MPV_FORMAT_FLAG reads one int from `v`.
+        unsafe { (self.api.set_property)(self.handle, n.as_ptr(), FMT_FLAG, (&raw mut v).cast()) };
+    }
+
+    /// Events that arrived since the last call; never blocks.
+    pub fn events(&self) -> Vec<Event> {
+        let mut out = Vec::new();
+        loop {
+            // SAFETY: a zero timeout returns at once; the event stays valid until the next call.
+            let ev = unsafe { &*(self.api.wait_event)(self.handle, 0.0) };
+            match ev.event_id {
+                EV_NONE | EV_SHUTDOWN => break,
+                EV_FILE_LOADED => out.push(Event::FileLoaded),
+                EV_END_FILE if !ev.data.is_null() => {
+                    // SAFETY: END_FILE events carry an mpv_event_end_file.
+                    let end = unsafe { &*ev.data.cast::<RawEndFile>() };
+                    // reasons: 0 eof, 2 stop, 3 quit, 4 error, 5 redirect
+                    let error = (end.reason == 4).then(|| self.err(end.error));
+                    out.push(Event::EndFile { eof: end.reason == 0, error });
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+impl Drop for Mpv {
+    fn drop(&mut self) {
+        // SAFETY: the handle is destroyed once, here.
+        unsafe { (self.api.terminate_destroy)(self.handle) };
+    }
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s.replace('\0', "")).unwrap_or_default()
+}

@@ -1,0 +1,157 @@
+//! Win32 pieces: the child window mpv draws the picture into, rounded corners, and the check for a
+//! game in front.
+//!
+//! Layers inside the RefractPlayer window, bottom to top:
+//! 1. HyperGlass, a DirectComposition target made with `topmost = false` (behind child windows);
+//! 2. the video child window (mpv's DirectX swap chain);
+//! 3. egui, a DirectComposition target made with `topmost = true` (patched wgpu-hal), cleared to
+//!    nothing, so controls float over the picture and the glass shows where nothing is painted.
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, BLACK_BRUSH};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, EnumChildWindows, RegisterClassW, SetWindowPos, ShowWindow, SW_HIDE,
+    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_DISABLED,
+};
+use windows::core::w;
+
+/// The child window the picture is drawn into. It is disabled, and so are mpv's own windows inside
+/// it, so the mouse falls through to the RefractPlayer window and egui sees every click and move.
+pub struct VideoWindow {
+    pub hwnd: isize,
+    shown: Option<RECT>,
+}
+
+extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // SAFETY: default handling for a window of our own class.
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+impl VideoWindow {
+    pub fn new(parent: isize) -> Option<Self> {
+        // SAFETY: registering a class and creating a child of our own top-level window.
+        unsafe {
+            let hinstance = GetModuleHandleW(None).ok()?;
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(video_proc),
+                hInstance: hinstance.into(),
+                lpszClassName: w!("RefractVideo"),
+                hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("RefractVideo"),
+                w!(""),
+                WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
+                0,
+                0,
+                16,
+                16,
+                Some(HWND(parent as *mut _)),
+                None,
+                Some(hinstance.into()),
+                None,
+            )
+            .ok()?;
+            Some(VideoWindow { hwnd: hwnd.0 as isize, shown: None })
+        }
+    }
+
+    /// Show the picture in `r` (physical pixels, client coordinates), or hide it with `None`.
+    pub fn place(&mut self, r: Option<RECT>) {
+        if r.map(|r| (r.left, r.top, r.right, r.bottom)) == self.shown.map(|r| (r.left, r.top, r.right, r.bottom)) {
+            return;
+        }
+        self.shown = r;
+        let h = HWND(self.hwnd as *mut _);
+        // SAFETY: moving and showing our own child window.
+        unsafe {
+            match r {
+                Some(r) => {
+                    let _ = SetWindowPos(
+                        h,
+                        None,
+                        r.left,
+                        r.top,
+                        (r.right - r.left).max(1),
+                        (r.bottom - r.top).max(1),
+                        SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                    );
+                }
+                None => {
+                    let _ = ShowWindow(h, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    /// mpv makes its own window inside ours; keep it disabled so it never takes the mouse.
+    pub fn disable_children(&self) {
+        extern "system" fn each(h: HWND, _: LPARAM) -> windows::core::BOOL {
+            // SAFETY: disabling a child window of our own video window.
+            unsafe {
+                let _ = EnableWindow(h, false);
+            }
+            true.into()
+        }
+        // SAFETY: enumerating the children of our own window with a callback that only disables them.
+        unsafe {
+            let _ = EnumChildWindows(Some(HWND(self.hwnd as *mut _)), Some(each), LPARAM(0));
+        }
+    }
+}
+
+/// Windows 11 rounded corners for the frameless window.
+pub fn round_corners(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
+    let pref = DWMWCP_ROUND;
+    // SAFETY: a correctly sized value for our own window.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            HWND(hwnd as *mut _),
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            std::ptr::from_ref(&pref).cast(),
+            std::mem::size_of_val(&pref) as u32,
+        );
+    }
+}
+
+/// The window in front belongs to another program and covers its whole monitor (a game, full
+/// screen or borderless).
+pub fn game_in_front() -> bool {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId};
+    // SAFETY: read-only queries about the foreground window with correctly sized buffers.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == std::process::id() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(fg, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..n]);
+        if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() {
+            return false;
+        }
+        let m = mi.rcMonitor;
+        r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+    }
+}
