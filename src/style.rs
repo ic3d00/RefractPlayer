@@ -32,6 +32,7 @@ pub mod icon {
     pub const WARN: char = '\u{E7BA}';
     pub const CHIP: char = '\u{E950}';
     pub const CAMERA: char = '\u{E722}';
+    pub const SETTINGS: char = '\u{E713}';
     pub const WIN_MIN: char = '\u{E921}';
     pub const WIN_MAX: char = '\u{E922}';
     pub const WIN_RESTORE: char = '\u{E923}';

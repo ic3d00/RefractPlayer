@@ -13,6 +13,18 @@ A fast video player and converter for Windows, written in Rust, in a window of l
 - **Built-in converter.** MP4 (H.264, HEVC, AV1), WebM, MKV and MP4 remux, GIF, MP3, M4A, FLAC and WAV. It uses the AMD, NVIDIA or Intel GPU encoder when that works on the PC, and runs at low priority so games and other work stay smooth.
 - **HyperGlass window.** The window bends and frosts the screen behind it, using the glass engine from [rustyfiles](https://github.com/gelenmedya/rustyfiles). If rustyfiles is installed, RefractPlayer follows its glass settings. The glass is switched off in full screen and while a game is in front.
 
+## Settings
+
+The gear in the title bar opens Settings:
+
+- **Glass window**: switch the frosted glass off if you prefer a plain dark window. It uses less of the graphics card, and the next start is faster.
+- **Hardware decoding**: decode on the graphics card (on by default). Turn it off if a video shows glitches.
+- **Resume where I left off**: reopens a video where you stopped it (on by default).
+- **Loop** and **Always on top**.
+- **Set as default**: registers RefractPlayer with Windows for video and audio files and opens the Default apps page, where you click *Set default*. Windows does not let any program make itself the default without that click.
+
+For installers and scripts: `RefractPlayer.exe --register` registers the file types silently, and `--unregister` removes them.
+
 ## Keys
 
 | key | action |

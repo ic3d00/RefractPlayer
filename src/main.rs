@@ -2,6 +2,7 @@
 //! RefractPlayer: a fast video player and converter for Windows with a HyperGlass window.
 
 mod app;
+mod assoc;
 mod convert;
 mod glass;
 mod mpv;
@@ -133,6 +134,16 @@ fn main() {
     // the DirectX 12 check costs ~0.4 s, so it runs once and is remembered
     let known = data_dir().join("dx12-ok");
     let glass = !opted_out && (known.exists() || (dx12_ok() && std::fs::write(&known, b"1").is_ok()));
+    // --register / --unregister: file types for installers and package managers
+    if args.iter().any(|a| a == "--register") {
+        let r = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| assoc::register(&exe));
+        log::info!("register: {r:?}");
+        std::process::exit(i32::from(r.is_err()));
+    }
+    if args.iter().any(|a| a == "--unregister") {
+        assoc::unregister();
+        return;
+    }
     if let Some(i) = args.iter().position(|a| a == "--convert-test") {
         convert_test(args.get(i + 1).map(PathBuf::from));
         return;
@@ -154,6 +165,9 @@ fn main() {
         if n.len() == 4 {
             viewport = viewport.with_position([n[0], n[1]]).with_inner_size([n[2], n[3]]);
         }
+    }
+    if std::env::var_os("REFRACTPLAYER_CAPTURE").is_some() {
+        viewport = viewport.with_active(false);
     }
     if selftest {
         // off screen and never focused: a test run must not get in the way

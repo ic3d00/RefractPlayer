@@ -23,6 +23,10 @@ const BAR_H: f32 = 96.0;
 struct Settings {
     volume: f64,
     muted: bool,
+    hwdec: bool,
+    resume: bool,
+    looping: bool,
+    on_top: bool,
 }
 
 impl Settings {
@@ -36,10 +40,28 @@ impl Settings {
         Settings {
             volume: get("volume").and_then(|v| v.parse().ok()).unwrap_or(30.0f64).clamp(0.0, 100.0),
             muted: get("muted").is_some_and(|v| v == "true"),
+            hwdec: get("hwdec").is_none_or(|v| v != "false"),
+            resume: get("resume").is_none_or(|v| v != "false"),
+            looping: get("loop").is_some_and(|v| v == "true"),
+            on_top: get("on_top").is_some_and(|v| v == "true"),
         }
     }
     fn save(&self) {
-        let _ = std::fs::write(Self::path(), format!("volume={:.0}\nmuted={}\n", self.volume, self.muted));
+        let _ = std::fs::write(
+            Self::path(),
+            format!(
+                "volume={:.0}\nmuted={}\nhwdec={}\nresume={}\nloop={}\non_top={}\n",
+                self.volume, self.muted, self.hwdec, self.resume, self.looping, self.on_top
+            ),
+        );
+    }
+    /// The glass is kept as a file the start-up code checks before the window opens.
+    fn glass_wanted() -> bool {
+        !crate::data_dir().join("noglass").exists()
+    }
+    fn set_glass_wanted(on: bool) {
+        let f = crate::data_dir().join("noglass");
+        let _ = if on { std::fs::remove_file(f) } else { std::fs::write(f, b"off") };
     }
 }
 
@@ -76,6 +98,8 @@ pub struct App {
     last_disable: f64,
     toast: Option<(String, f64)>,
     convert: ConvertUi,
+    settings_open: bool,
+    test_clicks_done: usize,
     hw: Arc<Mutex<Option<HwEncoders>>>,
     selftest: Option<Selftest>,
     /// mpv's video-zoom (log2: 1.0 is 200%) and pan, in fractions of the zoomed picture
@@ -98,6 +122,7 @@ impl Early {
         let settings = Settings::load();
         let mpv = start_engine(video.hwnd, &settings, selftest).map_err(|e| log::warn!("early mpv: {e}")).ok()?;
         mpv.set_bool("pause", true);
+        set_start(&mpv, file, settings.resume && !selftest);
         mpv.load(file).ok()?;
         Some(Early { video, mpv, file: file.to_path_buf() })
     }
@@ -106,7 +131,45 @@ impl Early {
 fn start_engine(wid: isize, settings: &Settings, selftest: bool) -> Result<mpv::Mpv, String> {
     let m = mpv::Mpv::new(wid, settings.volume)?;
     m.set_bool("mute", settings.muted || selftest || std::env::var_os("REFRACTPLAYER_CAPTURE").is_some());
+    apply_engine_settings(&m, settings, selftest);
     Ok(m)
+}
+
+/// Positions to resume from, one `seconds<TAB>path` per line, newest last.
+fn resume_path() -> PathBuf {
+    crate::data_dir().join("resume.txt")
+}
+
+fn resume_read() -> Vec<(f64, String)> {
+    std::fs::read_to_string(resume_path())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t').and_then(|(t, p)| Some((t.parse().ok()?, p.to_owned()))))
+        .collect()
+}
+
+fn resume_write(path: &Path, pos: Option<f64>) {
+    let key = path.to_string_lossy().into_owned();
+    let mut list: Vec<(f64, String)> = resume_read().into_iter().filter(|(_, p)| *p != key).collect();
+    if let Some(t) = pos {
+        list.push((t, key));
+    }
+    let skip = list.len().saturating_sub(300);
+    let text: String = list.iter().skip(skip).map(|(t, p)| format!("{t:.1}\t{p}\n")).collect();
+    let _ = std::fs::write(resume_path(), text);
+}
+
+/// Tell mpv where the next file starts: where it was left, or the beginning.
+fn set_start(m: &mpv::Mpv, path: &Path, resume: bool) {
+    let key = path.to_string_lossy();
+    let at = resume.then(|| resume_read().into_iter().rev().find(|(_, p)| *p == key).map(|(t, _)| t)).flatten();
+    let _ = m.command(&["set", "start", &at.map_or("none".to_owned(), |t| format!("{t:.1}"))]);
+}
+
+fn apply_engine_settings(m: &mpv::Mpv, s: &Settings, selftest: bool) {
+    let _ = m.command(&["set", "hwdec", if s.hwdec { "auto-safe" } else { "no" }]);
+    let _ = selftest;
+    let _ = m.command(&["set", "loop-file", if s.looping { "inf" } else { "no" }]);
 }
 
 impl App {
@@ -161,12 +224,17 @@ impl App {
             last_disable: -10.0,
             toast: None,
             convert: ConvertUi { quality: 1, use_hw: true, ..Default::default() },
+            test_clicks_done: 0,
+            settings_open: std::env::args().any(|a| a == "--open-settings"),
             hw,
             selftest: selftest.then_some(Selftest { loaded_at: None, shot: false, done_at: None }),
             zoom: 0.0,
             pan: (0.0, 0.0),
             rounded: false,
         };
+        if app.settings.on_top {
+            cc.egui_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+        }
         if let Some(f) = preloaded {
             // already loading (paused) since before the window existed
             app.opened(&cc.egui_ctx, f);
@@ -178,10 +246,12 @@ impl App {
     }
 
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.remember_position();
         let Some(m) = &self.mpv else { return };
         log::info!("open {}", path.display());
         self.loaded = false;
         self.play_error = None;
+        set_start(m, &path, self.settings.resume && self.selftest.is_none());
         if let Err(e) = m.load(&path) {
             self.play_error = Some(e);
         }
@@ -200,6 +270,18 @@ impl App {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} - RefractPlayer")));
         self.file = Some(path);
+    }
+
+    /// Save where the current file stopped (Settings > Resume), or forget it near the end.
+    fn remember_position(&self) {
+        let (Some(m), true, Some(file)) = (&self.mpv, self.loaded, &self.file) else { return };
+        if !self.settings.resume || self.selftest.is_some() {
+            return;
+        }
+        let pos = m.get_f64("time-pos").unwrap_or(0.0);
+        let dur = m.get_f64("duration").unwrap_or(0.0);
+        let keep = pos >= 10.0 && !(dur > 0.0 && pos > dur - 10.0);
+        resume_write(file, keep.then_some(pos));
     }
 
     fn toast(&mut self, now: f64, text: impl Into<String>) {
@@ -278,6 +360,28 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Developer test: REFRACTPLAYER_TEST_CLICKS="1.5:560,190;2.0:560,252" clicks those points
+    /// (seconds after start : logical x,y) through egui's own input, so UI tests need no real mouse.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let Some(spec) = std::env::var_os("REFRACTPLAYER_TEST_CLICKS") else { return };
+        let t = crate::STARTED.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
+        for (i, item) in spec.to_string_lossy().split(';').enumerate() {
+            let Some((at, xy)) = item.split_once(':') else { continue };
+            let Some((x, y)) = xy.split_once(',') else { continue };
+            let (Ok(at), Ok(x), Ok(y)) = (at.parse::<f64>(), x.parse::<f32>(), y.parse::<f32>()) else { continue };
+            if t >= at && i >= self.test_clicks_done {
+                self.test_clicks_done = i + 1;
+                let pos = pos2(x, y);
+                let m = egui::Modifiers::NONE;
+                raw.events.push(egui::Event::PointerMoved(pos));
+                raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: m });
+                raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
+                log::info!("test click {i} at {x},{y}");
+                break;
+            }
+        }
+    }
+
     fn clear_color(&self, _v: &egui::Visuals) -> [f32; 4] {
         if self.glass.layered() { [0.0; 4] } else { egui::Rgba::from(BG).to_array() }
     }
@@ -307,10 +411,12 @@ impl eframe::App for App {
             for ev in m.events() {
                 match ev {
                     mpv::Event::FileLoaded => {
+                        // the resume point applies to this file only (and not to loop restarts)
+                        let _ = m.command(&["set", "start", "none"]);
                         self.loaded = true;
                         self.play_error = None;
                         let ms = crate::STARTED.get().map_or(0, |s| s.elapsed().as_millis());
-                        log::info!("file loaded ({ms} ms after start)");
+                        log::info!("file loaded ({ms} ms after start, at {:.1}s)", m.get_f64("time-pos").unwrap_or(0.0));
                         if let Some(t) = &mut self.selftest {
                             t.loaded_at = Some(Instant::now());
                         }
@@ -345,7 +451,8 @@ impl eframe::App for App {
         // ---------------------------------------------------------------- layout
         let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
-        let controls_shown = !fullscreen || paused || now - self.last_activity < 2.5 || self.convert.open;
+        let modal = self.convert.open || self.settings_open;
+        let controls_shown = !fullscreen || paused || now - self.last_activity < 2.5 || modal;
         let middle = if fullscreen {
             screen
         } else {
@@ -357,7 +464,7 @@ impl eframe::App for App {
         });
         // without the layered window the controls cannot float over the picture
         if !self.glass.layered() {
-            if self.convert.open {
+            if modal {
                 video_rect = None;
             } else if fullscreen && controls_shown {
                 video_rect = video_rect.map(|r| {
@@ -397,19 +504,19 @@ impl eframe::App for App {
         // ---------------------------------------------------------------- middle
         let mid = ui.interact(middle, Id::new("middle"), Sense::click_and_drag());
         if self.loaded {
-            if mid.clicked() && !self.convert.open {
+            if mid.clicked() && !modal {
                 self.toggle_pause();
             }
             if mid.double_clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
             }
-        } else if mid.clicked() && !self.convert.open {
+        } else if mid.clicked() && !modal {
             if let Some(p) = Self::pick_file() {
                 self.open(&ctx, p);
             }
         }
         // Ctrl+scroll zooms toward the pointer; drag moves the zoomed picture
-        if let (Some(vr), false) = (video_rect, self.convert.open) {
+        if let (Some(vr), false) = (video_rect, modal) {
             let zoom_delta = ctx.input(|i| i.zoom_delta());
             if mid.hovered() && (zoom_delta - 1.0).abs() > 1e-4 {
                 let at = mid.hover_pos().unwrap_or(vr.center());
@@ -429,7 +536,7 @@ impl eframe::App for App {
         }
         if mid.hovered() && !ctx.input(|i| i.modifiers.ctrl) {
             let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
-            if wheel != 0.0 && !self.convert.open {
+            if wheel != 0.0 && !modal {
                 self.set_volume(self.settings.volume + f64::from(wheel) / 12.0);
                 self.toast(now, format!("Volume {:.0}%", self.settings.volume));
             }
@@ -460,6 +567,9 @@ impl eframe::App for App {
 
         if self.convert.open {
             self.convert_panel(ui, screen, now, dur);
+        }
+        if self.settings_open {
+            self.settings_panel(ui, screen, now);
         }
 
         if let Some((text, at)) = &self.toast {
@@ -494,6 +604,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.remember_position();
         self.settings.save();
         if let Some(job) = &self.convert.job {
             if matches!(job.status(), Status::Running { .. }) {
@@ -516,7 +627,9 @@ impl App {
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         if pressed(Key::Escape) {
-            if self.convert.open && self.convert.job.as_ref().is_none_or(|j| !matches!(j.status(), Status::Running { .. })) {
+            if self.settings_open {
+                self.settings_open = false;
+            } else if self.convert.open && self.convert.job.as_ref().is_none_or(|j| !matches!(j.status(), Status::Running { .. })) {
                 self.convert.open = false;
             } else if fullscreen {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
@@ -528,7 +641,7 @@ impl App {
             }
             return;
         }
-        if self.convert.open {
+        if self.convert.open || self.settings_open {
             return;
         }
         if pressed(Key::Space) || pressed(Key::K) {
@@ -614,6 +727,7 @@ impl App {
     }
 
     fn open_converter(&mut self) {
+        self.settings_open = false;
         self.convert.open = true;
         if self.convert.job.is_none() || self.convert.source.is_none() {
             self.convert.source = self.file.clone();
@@ -635,7 +749,7 @@ impl App {
         ));
         let x = p.text(pos2(logo.right() + 9.0, rect.center().y), Align2::LEFT_CENTER, "RefractPlayer", style::bold_font(14.0), TEXT).right();
         let name = self.file_name();
-        let buttons_w = 46.0 * 3.0 + 44.0 * 2.0;
+        let buttons_w = 46.0 * 3.0 + 44.0 * 3.0;
         if !name.is_empty() {
             let max_w = (rect.right() - buttons_w - x - 30.0).max(40.0);
             let g = p.layout(name, style::font(13.0), DIM, max_w);
@@ -672,7 +786,12 @@ impl App {
         if icon_btn(ui, conv, "t-convert", icon::CONVERT, 15.0, TEXT).on_hover_text("Convert (C)").clicked() {
             self.open_converter();
         }
-        let open = Rect::from_center_size(pos2(right - 62.0, rect.center().y), vec2(36.0, 30.0));
+        let gear = Rect::from_center_size(pos2(right - 62.0, rect.center().y), vec2(36.0, 30.0));
+        if icon_btn(ui, gear, "t-settings", icon::SETTINGS, 15.0, TEXT).on_hover_text("Settings").clicked() {
+            self.settings_open = !self.settings_open;
+            self.convert.open = false;
+        }
+        let open = Rect::from_center_size(pos2(right - 104.0, rect.center().y), vec2(36.0, 30.0));
         if icon_btn(ui, open, "t-open", icon::OPEN, 15.0, TEXT).on_hover_text("Open a file (Ctrl+O)").clicked() {
             if let Some(f) = Self::pick_file() {
                 self.open(&ctx, f);
@@ -1093,6 +1212,117 @@ impl App {
         }
     }
 
+    fn settings_panel(&mut self, ui: &mut Ui, screen: Rect, now: f64) {
+        let ctx = ui.ctx().clone();
+        let size = vec2(560.0_f32.min(screen.width() - 40.0), 520.0_f32.min(screen.height() - 40.0));
+        let card = Rect::from_center_size(screen.center(), size);
+        let mut close = false;
+        let mut toast: Option<String> = None;
+        egui::Area::new(Id::new("settings-sheet")).order(egui::Order::Foreground).fixed_pos(screen.min).show(&ctx, |ui| {
+            let p = ui.painter().clone();
+            let block = ui.interact(screen, Id::new("settings-block"), Sense::click());
+            p.rect_filled(screen, 0.0, Color32::from_black_alpha(120));
+            p.rect_filled(card, 14.0, Color32::from_rgba_unmultiplied(0x12, 0x16, 0x22, 246));
+            p.rect_stroke(card, 14.0, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
+            if block.clicked() && !card.contains(block.interact_pointer_pos().unwrap_or(card.center())) {
+                close = true;
+            }
+            let left = card.left() + 26.0;
+            let right = card.right() - 26.0;
+            let mut y = card.top() + 30.0;
+            p.text(pos2(left, y), Align2::LEFT_CENTER, "Settings", style::bold_font(19.0), TEXT);
+            let x_r = Rect::from_center_size(pos2(card.right() - 28.0, y), vec2(32.0, 32.0));
+            if icon_btn(ui, x_r, "set-x", icon::CLOSE, 12.0, DIM).clicked() {
+                close = true;
+            }
+            y += 30.0;
+
+            let glass_on = Settings::glass_wanted();
+            let glass_note = if self.glass.available() {
+                "Frosted glass behind the window. Off uses less of the graphics card."
+            } else if glass_on {
+                "Turns on the next time RefractPlayer starts."
+            } else {
+                "Frosted glass behind the window. Off starts faster and uses less of the graphics card."
+            };
+            let rows: [(&str, &str, bool); 5] = [
+                ("Glass window", glass_note, glass_on),
+                ("Hardware decoding", "Decode on the graphics card. Turn off if a video shows glitches.", self.settings.hwdec),
+                ("Resume where I left off", "Reopen a video at the spot where you stopped it.", self.settings.resume),
+                ("Loop", "Play the video again from the start when it ends.", self.settings.looping),
+                ("Always on top", "Keep the player above other windows.", self.settings.on_top),
+            ];
+            for (i, (title, note, on)) in rows.into_iter().enumerate() {
+                let row = Rect::from_min_max(pos2(left - 10.0, y), pos2(right + 10.0, y + 58.0));
+                let resp = ui.interact(row, Id::new(("set-row", i)), Sense::click());
+                if resp.hovered() {
+                    p.rect_filled(row, 10.0, Color32::from_white_alpha(10));
+                    ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+                p.text(pos2(left, y + 19.0), Align2::LEFT_CENTER, title, style::bold_font(14.5), TEXT);
+                let g = p.layout(note.to_owned(), style::font(12.5), DIM, right - left - 70.0);
+                p.galley(pos2(left, y + 30.0), g, DIM);
+                toggle(&p, Rect::from_center_size(pos2(right - 20.0, y + 29.0), vec2(40.0, 22.0)), on);
+                if resp.clicked() {
+                    let on = !on;
+                    match i {
+                        0 => {
+                            Settings::set_glass_wanted(on);
+                            self.glass.set_allowed(on);
+                            if on && !self.glass.available() {
+                                toast = Some("The glass turns on the next time RefractPlayer starts".into());
+                            }
+                        }
+                        1 => self.settings.hwdec = on,
+                        2 => self.settings.resume = on,
+                        3 => self.settings.looping = on,
+                        _ => {
+                            self.settings.on_top = on;
+                            let level = if on { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
+                            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                        }
+                    }
+                    if let Some(m) = &self.mpv {
+                        apply_engine_settings(m, &self.settings, self.selftest.is_some());
+                    }
+                    self.settings.save();
+                }
+                y += 62.0;
+            }
+
+            // default player
+            y += 8.0;
+            p.line_segment([pos2(left, y), pos2(right, y)], Stroke::new(1.0, Color32::from_white_alpha(18)));
+            y += 22.0;
+            p.text(pos2(left, y), Align2::LEFT_CENTER, "Default player", style::bold_font(14.5), TEXT);
+            let g = p.layout(
+                "Opens Windows Settings with RefractPlayer selected: click Set default there.".to_owned(),
+                style::font(12.5),
+                DIM,
+                right - left - 200.0,
+            );
+            p.galley(pos2(left, y + 11.0), g, DIM);
+            let btn = Rect::from_min_size(pos2(right - 176.0, y - 15.0), vec2(176.0, 32.0));
+            if pill(ui, btn, "set-default", icon::CHECK, "Set as default", true).clicked() {
+                match std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| crate::assoc::register(&exe)) {
+                    Ok(()) => crate::assoc::open_default_apps(),
+                    Err(e) => {
+                        log::warn!("register: {e}");
+                        toast = Some("Could not register RefractPlayer with Windows".into());
+                    }
+                }
+            }
+            let v = format!("RefractPlayer {}  ·  github.com/ic3d00/RefractPlayer", env!("CARGO_PKG_VERSION"));
+            p.text(pos2(card.center().x, card.bottom() - 22.0), Align2::CENTER_CENTER, v, style::font(12.0), DIM);
+        });
+        if let Some(t) = toast {
+            self.toast(now, t);
+        }
+        if close {
+            self.settings_open = false;
+        }
+    }
+
     fn run_selftest(&mut self, ctx: &egui::Context, pos: f64, vw: i64, vh: i64) {
         let Some(t) = &mut self.selftest else { return };
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1206,6 +1436,18 @@ fn text_btn(ui: &mut Ui, rect: Rect, id: &str, text: &str, color: Color32) -> Re
     }
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, style::bold_font(12.5), if resp.hovered() { TEXT } else { color });
     resp
+}
+
+/// An on/off switch, drawn only (the whole settings row is the click target).
+fn toggle(p: &Painter, r: Rect, on: bool) {
+    let fill = if on { ACCENT } else { Color32::from_white_alpha(30) };
+    p.rect_filled(r, r.height() / 2.0, fill);
+    if !on {
+        p.rect_stroke(r, r.height() / 2.0, Stroke::new(1.0, Color32::from_white_alpha(60)), egui::StrokeKind::Inside);
+    }
+    let x = if on { r.right() - r.height() / 2.0 } else { r.left() + r.height() / 2.0 };
+    let knob = if on { Color32::from_rgb(0x0A, 0x0D, 0x18) } else { TEXT };
+    p.circle_filled(pos2(x, r.center().y), r.height() / 2.0 - 4.0, knob);
 }
 
 fn pill(ui: &mut Ui, rect: Rect, id: &str, glyph: char, text: &str, primary: bool) -> Response {

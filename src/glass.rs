@@ -12,6 +12,8 @@ const DEFAULT_SURFACE: u8 = 50;
 
 pub struct Glass {
     enabled: bool,
+    /// the user's switch in Settings (live; `enabled` is fixed at start)
+    allowed: bool,
     hwnd: isize,
     started: bool,
     attached: bool,
@@ -28,6 +30,7 @@ impl Glass {
     pub fn new(enabled: bool, hwnd: isize) -> Self {
         Glass {
             enabled: enabled && hwnd != 0,
+            allowed: true,
             hwnd,
             started: false,
             attached: false,
@@ -57,7 +60,7 @@ impl Glass {
         if self.look_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.read_look();
         }
-        let want = !self.fullscreen && !self.game;
+        let want = self.allowed && !self.fullscreen && !self.game;
         if want && !self.attached {
             let ok = rf_glass::attach(self.hwnd, true);
             rf_glass::set_freezable(self.hwnd, true);
@@ -68,6 +71,16 @@ impl Glass {
             rf_glass::detach(self.hwnd);
             self.attached = false;
         }
+    }
+
+    /// Turn the glass on or off from Settings while running.
+    pub fn set_allowed(&mut self, on: bool) {
+        self.allowed = on;
+    }
+
+    /// The glass can run in this session (DirectX 12 window); turning it on otherwise needs a restart.
+    pub fn available(&self) -> bool {
+        self.enabled
     }
 
     /// The glass is on the screen: paint only a wash over it, not the opaque backdrop.
