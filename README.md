@@ -2,6 +2,10 @@
 
 A fast video player and converter for Windows, written in Rust, in a window of live frosted glass.
 
+![RefractPlayer playing a video, with the desktop refracted through the glass around it](assets/demo.gif)
+
+**[Download for Windows](https://github.com/ic3d00/RefractPlayer/releases/latest)**: unzip anywhere and run `RefractPlayer.exe`. Nothing to install.
+
 - **Plays practically everything.** MP4, MKV, WebM, AVI, MOV, WMV, FLV, TS, ProRes, AV1, HEVC, VP9 and the rest, plus audio files. Decoding runs on the GPU when it can. Playback is done by [libmpv](https://mpv.io), which has FFmpeg inside.
 - **Opens in a blink.** No store app or media library is started first. The window appears and the first frame follows.
 - **Built-in converter.** MP4 (H.264, HEVC, AV1), WebM, MKV and MP4 remux, GIF, MP3, M4A, FLAC and WAV. It uses the AMD, NVIDIA or Intel GPU encoder when that works on the PC, and runs at low priority so games and other work stay smooth.

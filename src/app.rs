@@ -102,7 +102,7 @@ impl App {
             log::error!("mpv: {e}");
         }
         if let Some(m) = &mpv {
-            m.set_bool("mute", settings.muted || selftest);
+            m.set_bool("mute", settings.muted || selftest || std::env::var_os("REFRACTPLAYER_CAPTURE").is_some());
         }
         let hw = Arc::new(Mutex::new(None));
         {

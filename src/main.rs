@@ -128,7 +128,7 @@ fn main() {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let selftest = args.iter().any(|a| a == "--selftest");
-    let file = args.iter().find(|a| !a.starts_with("--")).map(PathBuf::from);
+    let file = args.iter().enumerate().find(|(i, a)| !a.starts_with("--") && (*i == 0 || args[i - 1] != "--at")).map(|(_, a)| PathBuf::from(a));
     let opted_out = data_dir().join("noglass").exists();
     // the DirectX 12 check costs ~0.4 s, so it runs once and is remembered
     let known = data_dir().join("dx12-ok");
@@ -148,6 +148,13 @@ fn main() {
         .with_transparent(glass)
         .with_drag_and_drop(true)
         .with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default());
+    // --at x,y,w,h places the window (for screenshots)
+    if let Some(v) = args.iter().position(|a| a == "--at").and_then(|i| args.get(i + 1)) {
+        let n: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        if n.len() == 4 {
+            viewport = viewport.with_position([n[0], n[1]]).with_inner_size([n[2], n[3]]);
+        }
+    }
     if selftest {
         // off screen and never focused: a test run must not get in the way
         viewport = viewport.with_position([-6000.0, -6000.0]).with_active(false).with_taskbar(false);

@@ -49,7 +49,8 @@ impl Glass {
         if !self.started {
             self.started = true;
             self.read_look();
-            rf_glass::set_freeze_when_behind(true);
+            // REFRACTPLAYER_CAPTURE keeps the glass live for screenshots of an unfocused window
+            rf_glass::set_freeze_when_behind(std::env::var_os("REFRACTPLAYER_CAPTURE").is_none());
         }
         self.fullscreen = fullscreen;
         self.watch_games();
