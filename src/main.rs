@@ -81,6 +81,12 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
         create.instance_descriptor.backends = wgpu::Backends::DX12;
         // a swap chain on a DirectComposition visual: the DX12 way to a see-through window
         create.instance_descriptor.backend_options.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+        // the default hint reserves memory in big blocks; the UI needs very little
+        let base = create.device_descriptor.clone();
+        create.device_descriptor = std::sync::Arc::new(move |adapter| wgpu::DeviceDescriptor {
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..base(adapter)
+        });
     }
     config
 }
