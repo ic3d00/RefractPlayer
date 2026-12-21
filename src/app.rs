@@ -78,6 +78,9 @@ pub struct App {
     convert: ConvertUi,
     hw: Arc<Mutex<Option<HwEncoders>>>,
     selftest: Option<Selftest>,
+    /// mpv's video-zoom (log2: 1.0 is 200%) and pan, in fractions of the zoomed picture
+    zoom: f64,
+    pan: (f64, f64),
     rounded: bool,
 }
 
@@ -127,6 +130,8 @@ impl App {
             convert: ConvertUi { quality: 1, use_hw: true, ..Default::default() },
             hw,
             selftest: selftest.then_some(Selftest { loaded_at: None, shot: false, done_at: None }),
+            zoom: 0.0,
+            pan: (0.0, 0.0),
             rounded: false,
         };
         if let Some(f) = file {
@@ -145,6 +150,11 @@ impl App {
             self.play_error = Some(e);
         }
         m.set_bool("pause", false);
+        self.zoom = 0.0;
+        self.pan = (0.0, 0.0);
+        m.set_f64("video-zoom", 0.0);
+        m.set_f64("video-pan-x", 0.0);
+        m.set_f64("video-pan-y", 0.0);
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} - RefractPlayer")));
         self.file = Some(path);
@@ -343,7 +353,7 @@ impl eframe::App for App {
         }
 
         // ---------------------------------------------------------------- middle
-        let mid = ui.interact(middle, Id::new("middle"), Sense::click());
+        let mid = ui.interact(middle, Id::new("middle"), Sense::click_and_drag());
         if self.loaded {
             if mid.clicked() && !self.convert.open {
                 self.toggle_pause();
@@ -356,7 +366,26 @@ impl eframe::App for App {
                 self.open(&ctx, p);
             }
         }
-        if mid.hovered() {
+        // Ctrl+scroll zooms toward the pointer; drag moves the zoomed picture
+        if let (Some(vr), false) = (video_rect, self.convert.open) {
+            let zoom_delta = ctx.input(|i| i.zoom_delta());
+            if mid.hovered() && (zoom_delta - 1.0).abs() > 1e-4 {
+                let at = mid.hover_pos().unwrap_or(vr.center());
+                self.zoom_by(f64::from(zoom_delta).log2(), at, vr);
+                self.toast(now, format!("Zoom {:.0}%", 2f64.powf(self.zoom) * 100.0));
+            }
+            if mid.dragged() && self.zoom > 0.0 {
+                let d = mid.drag_delta();
+                let s = 2f64.powf(self.zoom);
+                self.pan.0 += f64::from(d.x / vr.width()) / s;
+                self.pan.1 += f64::from(d.y / vr.height()) / s;
+                self.apply_zoom();
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            } else if mid.hovered() && self.zoom > 0.0 {
+                ctx.set_cursor_icon(CursorIcon::Grab);
+            }
+        }
+        if mid.hovered() && !ctx.input(|i| i.modifiers.ctrl) {
             let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
             if wheel != 0.0 && !self.convert.open {
                 self.set_volume(self.settings.volume + f64::from(wheel) / 12.0);
@@ -501,11 +530,44 @@ impl App {
         if pressed(Key::S) && !ctrl {
             self.cycle_track(now, "sid");
         }
+        if ctrl && (pressed(Key::Num0) || pressed(Key::Backspace)) {
+            self.zoom = 0.0;
+            self.pan = (0.0, 0.0);
+            self.apply_zoom();
+            self.toast(now, "Zoom 100%");
+        }
         if pressed(Key::C) {
             self.open_converter();
         }
         if ctrl && pressed(Key::S) {
             self.snapshot(now);
+        }
+    }
+
+    /// Zoom by `steps` (log2) keeping the point of the picture under `at` where it is.
+    fn zoom_by(&mut self, steps: f64, at: Pos2, vr: Rect) {
+        let old = 2f64.powf(self.zoom);
+        self.zoom = (self.zoom + steps).clamp(0.0, 3.0);
+        let new = 2f64.powf(self.zoom);
+        // pointer offset from the picture's centre, in fractions of its unzoomed size
+        let u = (f64::from((at.x - vr.center().x) / vr.width()), f64::from((at.y - vr.center().y) / vr.height()));
+        self.pan.0 = u.0 / new - u.0 / old + self.pan.0;
+        self.pan.1 = u.1 / new - u.1 / old + self.pan.1;
+        self.apply_zoom();
+    }
+
+    /// Send zoom and pan to mpv, keeping the picture over the whole frame (no empty edges).
+    fn apply_zoom(&mut self) {
+        let s = 2f64.powf(self.zoom);
+        let lim = (1.0 - 1.0 / s) / 2.0;
+        self.pan = (self.pan.0.clamp(-lim, lim), self.pan.1.clamp(-lim, lim));
+        if self.zoom <= 0.0 {
+            self.pan = (0.0, 0.0);
+        }
+        if let Some(m) = &self.mpv {
+            m.set_f64("video-zoom", self.zoom);
+            m.set_f64("video-pan-x", self.pan.0);
+            m.set_f64("video-pan-y", self.pan.1);
         }
     }
 

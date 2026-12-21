@@ -23,6 +23,8 @@ A fast video player and converter for Windows, written in Rust, in a window of l
 | C | converter |
 | Ctrl+O | open a file |
 | Ctrl+S | snapshot to the Desktop |
+| Ctrl+scroll | zoom toward the pointer (drag to move around) |
+| Ctrl+0 | reset zoom |
 
 ## Running it
 
