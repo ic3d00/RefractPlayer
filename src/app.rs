@@ -100,6 +100,8 @@ pub struct App {
     convert: ConvertUi,
     settings_open: bool,
     test_clicks_done: usize,
+    /// a test drag in progress: (from, to, start time)
+    test_drag: Option<(egui::Pos2, egui::Pos2, f64)>,
     hw: Arc<Mutex<Option<HwEncoders>>>,
     selftest: Option<Selftest>,
     /// mpv's video-zoom (log2: 1.0 is 200%) and pan, in fractions of the zoomed picture
@@ -225,6 +227,7 @@ impl App {
             toast: None,
             convert: ConvertUi { quality: 1, use_hw: true, ..Default::default() },
             test_clicks_done: 0,
+            test_drag: None,
             settings_open: std::env::args().any(|a| a == "--open-settings"),
             hw,
             selftest: selftest.then_some(Selftest { loaded_at: None, shot: false, done_at: None }),
@@ -323,16 +326,16 @@ impl App {
 
     fn seek_rel(&self, secs: f64) {
         if let Some(m) = &self.mpv {
-            let _ = m.command(&["seek", &format!("{secs}"), "relative"]);
+            m.command_async(&["seek", &format!("{secs}"), "relative"]);
         }
     }
 
     fn toggle_pause(&self) {
         if let Some(m) = &self.mpv {
             if m.get_bool("eof-reached").unwrap_or(false) {
-                let _ = m.command(&["seek", "0", "absolute"]);
+                m.command_async(&["seek", "0", "absolute"]);
             }
-            let _ = m.command(&["cycle", "pause"]);
+            m.command_async(&["cycle", "pause"]);
         }
     }
 
@@ -368,10 +371,38 @@ impl eframe::App for App {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
         let Some(spec) = std::env::var_os("REFRACTPLAYER_TEST_CLICKS") else { return };
         let t = crate::STARTED.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
+        // a drag runs over 2 s: press, move a little every frame, release
+        if let Some((a, b, t0)) = self.test_drag {
+            let k = ((t - t0) / 2.0).clamp(0.0, 1.0) as f32;
+            let pos = a + (b - a) * k;
+            raw.events.push(egui::Event::PointerMoved(pos));
+            if k >= 1.0 {
+                raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+                self.test_drag = None;
+                log::info!("test drag done");
+            }
+            _ctx.request_repaint();
+            return;
+        }
         for (i, item) in spec.to_string_lossy().split(';').enumerate() {
             let Some((at, xy)) = item.split_once(':') else { continue };
             // "z" before the point: one zoom step (Ctrl+scroll) toward it instead of a click
             let (zoom, xy) = match xy.strip_prefix('z') { Some(r) => (true, r), None => (false, xy) };
+            // "d" before "x1,y1>x2,y2": drag between the two points
+            if let Some(r) = xy.strip_prefix('d') {
+                let pt = |s: &str| s.split_once(',').and_then(|(x, y)| Some(pos2(x.parse().ok()?, y.parse().ok()?)));
+                let (Some((a, b)), Ok(at)) = (r.split_once('>').and_then(|(a, b)| Some((pt(a)?, pt(b)?))), at.parse::<f64>()) else { continue };
+                if t >= at && i >= self.test_clicks_done {
+                    self.test_clicks_done = i + 1;
+                    raw.events.push(egui::Event::PointerMoved(a));
+                    raw.events.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+                    self.test_drag = Some((a, b, t));
+                    log::info!("test drag {i} from {a:?} to {b:?}");
+                    _ctx.request_repaint();
+                    break;
+                }
+                continue;
+            }
             let Some((x, y)) = xy.split_once(',') else { continue };
             let (Ok(at), Ok(x), Ok(y)) = (at.parse::<f64>(), x.parse::<f32>(), y.parse::<f32>()) else { continue };
             if t >= at && i >= self.test_clicks_done {
@@ -621,7 +652,20 @@ impl eframe::App for App {
                 job.cancel();
             }
         }
-        self.mpv = None;
+        if let Some(m) = self.mpv.take() {
+            // hide at once so closing feels instant, then let mpv stop without blocking this thread
+            win::hide(self.hwnd);
+            let job = m.shutdown_in_background();
+            let t0 = std::time::Instant::now();
+            while !job.is_finished() && t0.elapsed() < std::time::Duration::from_millis(2500) {
+                win::pump_messages();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !job.is_finished() {
+                log::warn!("mpv did not stop in time; leaving anyway");
+                std::process::exit(0);
+            }
+        }
     }
 }
 
@@ -853,14 +897,14 @@ impl App {
                     if now - self.last_seek_sent > 0.08 {
                         self.last_seek_sent = now;
                         if let Some(m) = &self.mpv {
-                            let _ = m.command(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
+                            m.command_async(&["seek", &format!("{t:.3}"), "absolute+keyframes"]);
                         }
                     }
                 }
                 if hit.clicked() || hit.drag_stopped() {
                     self.seek_drag = None;
                     if let Some(m) = &self.mpv {
-                        let _ = m.command(&["seek", &format!("{t:.3}"), "absolute"]);
+                        m.command_async(&["seek", &format!("{t:.3}"), "absolute"]);
                     }
                 }
             }
@@ -1357,7 +1401,7 @@ impl App {
                 log::info!("selftest: screenshot {r:?}");
                 t.done_at = Some(Instant::now());
             }
-        } else if self.play_error.is_some() || crate::STARTED.get().is_some_and(|s| s.elapsed().as_secs() > 15) {
+        } else if t.done_at.is_none() && (self.play_error.is_some() || crate::STARTED.get().is_some_and(|s| s.elapsed().as_secs() > 15)) {
             log::error!("selftest: not loaded ({:?})", self.play_error);
             t.done_at = Some(Instant::now());
         }

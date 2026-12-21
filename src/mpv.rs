@@ -2,6 +2,8 @@
 //! opens practically every audio and video format and decodes on the GPU; it draws straight into
 //! a child window that RefractPlayer places where the picture goes.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 
@@ -13,6 +15,32 @@ const EV_NONE: c_int = 0;
 const EV_SHUTDOWN: c_int = 1;
 const EV_END_FILE: c_int = 7;
 const EV_FILE_LOADED: c_int = 8;
+const EV_PROPERTY_CHANGE: c_int = 22;
+
+/// Values the UI reads every frame. mpv pushes their changes as events, so reading them never
+/// waits on mpv (a synchronous read blocks while mpv is busy seeking or opening a file).
+const OBSERVED: &[(&str, c_int)] = &[
+    ("pause", FMT_FLAG),
+    ("eof-reached", FMT_FLAG),
+    ("time-pos", FMT_DOUBLE),
+    ("duration", FMT_DOUBLE),
+    ("dwidth", FMT_INT64),
+    ("dheight", FMT_INT64),
+];
+
+#[derive(Clone, Copy)]
+enum Val {
+    Flag(bool),
+    Double(f64),
+    Int(i64),
+}
+
+#[repr(C)]
+struct RawProperty {
+    name: *const c_char,
+    format: c_int,
+    data: *mut c_void,
+}
 
 #[repr(C)]
 struct RawEvent {
@@ -35,8 +63,10 @@ struct Api {
     initialize: unsafe extern "C" fn(Handle) -> c_int,
     set_option_string: unsafe extern "C" fn(Handle, *const c_char, *const c_char) -> c_int,
     command: unsafe extern "C" fn(Handle, *mut *const c_char) -> c_int,
+    command_async: unsafe extern "C" fn(Handle, u64, *mut *const c_char) -> c_int,
+    set_property_async: unsafe extern "C" fn(Handle, u64, *const c_char, c_int, *mut c_void) -> c_int,
+    observe_property: unsafe extern "C" fn(Handle, u64, *const c_char, c_int) -> c_int,
     get_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
-    set_property: unsafe extern "C" fn(Handle, *const c_char, c_int, *mut c_void) -> c_int,
     get_property_string: unsafe extern "C" fn(Handle, *const c_char) -> *mut c_char,
     free: unsafe extern "C" fn(*mut c_void),
     wait_event: unsafe extern "C" fn(Handle, f64) -> *mut RawEvent,
@@ -53,6 +83,7 @@ pub enum Event {
 pub struct Mpv {
     api: Api,
     handle: Handle,
+    seen: RefCell<HashMap<&'static str, Val>>,
     _lib: libloading::Library,
 }
 
@@ -92,8 +123,10 @@ impl Mpv {
                 initialize: sym!("mpv_initialize"),
                 set_option_string: sym!("mpv_set_option_string"),
                 command: sym!("mpv_command"),
+                command_async: sym!("mpv_command_async"),
+                set_property_async: sym!("mpv_set_property_async"),
+                observe_property: sym!("mpv_observe_property"),
                 get_property: sym!("mpv_get_property"),
-                set_property: sym!("mpv_set_property"),
                 get_property_string: sym!("mpv_get_property_string"),
                 free: sym!("mpv_free"),
                 wait_event: sym!("mpv_wait_event"),
@@ -106,7 +139,7 @@ impl Mpv {
         if handle.is_null() {
             return Err("mpv_create failed".into());
         }
-        let mpv = Mpv { api, handle, _lib: lib };
+        let mpv = Mpv { api, handle, seen: RefCell::new(HashMap::new()), _lib: lib };
         let wid = wid.to_string();
         let volume = format!("{volume:.0}");
         let options: &[(&str, &str)] = &[
@@ -143,6 +176,11 @@ impl Mpv {
         if rc < 0 {
             return Err(format!("mpv_initialize: {}", mpv.err(rc)));
         }
+        for (i, (name, fmt)) in OBSERVED.iter().enumerate() {
+            let n = cstr(name);
+            // SAFETY: a valid C string; mpv copies the name.
+            unsafe { (mpv.api.observe_property)(mpv.handle, i as u64 + 1, n.as_ptr(), *fmt) };
+        }
         Ok(mpv)
     }
 
@@ -167,11 +205,30 @@ impl Mpv {
         if rc < 0 { Err(self.err(rc)) } else { Ok(()) }
     }
 
+    /// Send a command without waiting for mpv to run it (seeks, pause): the UI never stalls.
+    pub fn command_async(&self, args: &[&str]) {
+        let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
+        let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
+        ptrs.push(std::ptr::null());
+        // SAFETY: mpv copies the arguments before returning.
+        let rc = unsafe { (self.api.command_async)(self.handle, 0, ptrs.as_mut_ptr()) };
+        if rc < 0 {
+            log::warn!("mpv {}: {}", args.first().unwrap_or(&""), self.err(rc));
+        }
+    }
+
+    fn observed(&self, name: &str) -> Option<Val> {
+        self.seen.borrow().get(name).copied()
+    }
+
     pub fn load(&self, path: &Path) -> Result<(), String> {
         self.command(&["loadfile", &path.to_string_lossy(), "replace"])
     }
 
     pub fn get_f64(&self, name: &str) -> Option<f64> {
+        if OBSERVED.iter().any(|(o, _)| *o == name) {
+            return match self.observed(name) { Some(Val::Double(v)) => Some(v), _ => None };
+        }
         let n = cstr(name);
         let mut v = 0f64;
         // SAFETY: MPV_FORMAT_DOUBLE writes one f64 into `v`.
@@ -180,6 +237,9 @@ impl Mpv {
     }
 
     pub fn get_i64(&self, name: &str) -> Option<i64> {
+        if OBSERVED.iter().any(|(o, _)| *o == name) {
+            return match self.observed(name) { Some(Val::Int(v)) => Some(v), _ => None };
+        }
         let n = cstr(name);
         let mut v = 0i64;
         // SAFETY: MPV_FORMAT_INT64 writes one i64 into `v`.
@@ -188,6 +248,9 @@ impl Mpv {
     }
 
     pub fn get_bool(&self, name: &str) -> Option<bool> {
+        if OBSERVED.iter().any(|(o, _)| *o == name) {
+            return match self.observed(name) { Some(Val::Flag(v)) => Some(v), _ => None };
+        }
         let n = cstr(name);
         let mut v: c_int = 0;
         // SAFETY: MPV_FORMAT_FLAG writes one int into `v`.
@@ -211,15 +274,19 @@ impl Mpv {
 
     pub fn set_f64(&self, name: &str, mut v: f64) {
         let n = cstr(name);
-        // SAFETY: MPV_FORMAT_DOUBLE reads one f64 from `v`.
-        unsafe { (self.api.set_property)(self.handle, n.as_ptr(), FMT_DOUBLE, (&raw mut v).cast()) };
+        // SAFETY: MPV_FORMAT_DOUBLE reads one f64 from `v`; the async call copies it at once.
+        unsafe { (self.api.set_property_async)(self.handle, 0, n.as_ptr(), FMT_DOUBLE, (&raw mut v).cast()) };
     }
 
     pub fn set_bool(&self, name: &str, v: bool) {
         let n = cstr(name);
         let mut v: c_int = v.into();
-        // SAFETY: MPV_FORMAT_FLAG reads one int from `v`.
-        unsafe { (self.api.set_property)(self.handle, n.as_ptr(), FMT_FLAG, (&raw mut v).cast()) };
+        // SAFETY: MPV_FORMAT_FLAG reads one int from `v`; the async call copies it at once.
+        unsafe { (self.api.set_property_async)(self.handle, 0, n.as_ptr(), FMT_FLAG, (&raw mut v).cast()) };
+        // the UI reads pause right after toggling it; don't wait for the event
+        if let Some(key) = OBSERVED.iter().map(|(o, _)| *o).find(|o| *o == name) {
+            self.seen.borrow_mut().insert(key, Val::Flag(v != 0));
+        }
     }
 
     /// Events that arrived since the last call; never blocks.
@@ -231,6 +298,25 @@ impl Mpv {
             match ev.event_id {
                 EV_NONE | EV_SHUTDOWN => break,
                 EV_FILE_LOADED => out.push(Event::FileLoaded),
+                EV_PROPERTY_CHANGE if !ev.data.is_null() => {
+                    // SAFETY: PROPERTY_CHANGE events carry an mpv_event_property.
+                    let prop = unsafe { &*ev.data.cast::<RawProperty>() };
+                    let Some(key) = OBSERVED.get((ev.reply_userdata as usize).wrapping_sub(1)).map(|(n, _)| *n) else { continue };
+                    // SAFETY: `data` points at a value of `format`; format 0 means "unavailable".
+                    let val = unsafe {
+                        match prop.format {
+                            FMT_FLAG => Some(Val::Flag(*prop.data.cast::<c_int>() != 0)),
+                            FMT_DOUBLE => Some(Val::Double(*prop.data.cast::<f64>())),
+                            FMT_INT64 => Some(Val::Int(*prop.data.cast::<i64>())),
+                            _ => None,
+                        }
+                    };
+                    let mut seen = self.seen.borrow_mut();
+                    match val {
+                        Some(v) => seen.insert(key, v),
+                        None => seen.remove(key),
+                    };
+                }
                 EV_END_FILE if !ev.data.is_null() => {
                     // SAFETY: END_FILE events carry an mpv_event_end_file.
                     let end = unsafe { &*ev.data.cast::<RawEndFile>() };
@@ -242,6 +328,21 @@ impl Mpv {
             }
         }
         out
+    }
+}
+
+impl Mpv {
+    /// Shut mpv down off the UI thread. mpv's video output may need the window's thread while it
+    /// closes, so waiting for it there can deadlock; the caller keeps pumping messages meanwhile.
+    pub fn shutdown_in_background(self) -> std::thread::JoinHandle<()> {
+        struct SendBox(Mpv);
+        // SAFETY: see `unsafe impl Send for Mpv`; nothing else uses the handle after this.
+        unsafe impl Send for SendBox {}
+        let b = SendBox(self);
+        std::thread::spawn(move || {
+            let b = b;
+            drop(b.0);
+        })
     }
 }
 

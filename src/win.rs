@@ -183,3 +183,27 @@ pub fn game_in_front() -> bool {
         r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
     }
 }
+
+/// Hide a window without touching focus (used when closing).
+pub fn hide(hwnd: isize) {
+    if hwnd != 0 {
+        // SAFETY: hiding our own window.
+        unsafe {
+            let _ = ShowWindow(HWND(hwnd as *mut _), SW_HIDE);
+        }
+    }
+}
+
+/// Handle any messages waiting for this thread's windows, so a background thread that sends
+/// them one (mpv closing its video output) is never stuck waiting.
+pub fn pump_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage};
+    let mut msg = MSG::default();
+    // SAFETY: the standard message loop on the current thread.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
