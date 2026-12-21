@@ -84,30 +84,63 @@ pub struct App {
     rounded: bool,
 }
 
+/// mpv started before the main window: the hidden video window it draws into and the file it is
+/// loading, paused.
+pub struct Early {
+    video: win::VideoWindow,
+    mpv: mpv::Mpv,
+    file: PathBuf,
+}
+
+impl Early {
+    pub fn start(file: &std::path::Path, selftest: bool) -> Option<Self> {
+        let video = win::VideoWindow::new_detached()?;
+        let settings = Settings::load();
+        let mpv = start_engine(video.hwnd, &settings, selftest).map_err(|e| log::warn!("early mpv: {e}")).ok()?;
+        mpv.set_bool("pause", true);
+        mpv.load(file).ok()?;
+        Some(Early { video, mpv, file: file.to_path_buf() })
+    }
+}
+
+fn start_engine(wid: isize, settings: &Settings, selftest: bool) -> Result<mpv::Mpv, String> {
+    let m = mpv::Mpv::new(wid, settings.volume)?;
+    m.set_bool("mute", settings.muted || selftest || std::env::var_os("REFRACTPLAYER_CAPTURE").is_some());
+    Ok(m)
+}
+
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, selftest: bool, glass_on: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, file: Option<PathBuf>, early: Option<Early>, selftest: bool, glass_on: bool) -> Self {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let hwnd = match cc.window_handle().map(|h| h.as_raw()) {
             Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
             _ => 0,
         };
-        let video = win::VideoWindow::new(hwnd);
         let settings = Settings::load();
-        let (mpv, mpv_error) = match video.as_ref().map(|v| mpv::Mpv::new(v.hwnd, settings.volume)) {
-            Some(Ok(m)) => (Some(m), None),
-            Some(Err(e)) => (None, Some(e)),
-            None => (None, Some("could not create the video window".into())),
+        let (video, mpv, mpv_error, preloaded) = match early {
+            Some(e) => {
+                e.video.adopt(hwnd);
+                (Some(e.video), Some(e.mpv), None, Some(e.file))
+            }
+            None => {
+                let video = win::VideoWindow::new(hwnd);
+                let (mpv, err) = match video.as_ref().map(|v| start_engine(v.hwnd, &settings, selftest)) {
+                    Some(Ok(m)) => (Some(m), None),
+                    Some(Err(e)) => (None, Some(e)),
+                    None => (None, Some("could not create the video window".into())),
+                };
+                (video, mpv, err, None)
+            }
         };
         if let Some(e) = &mpv_error {
             log::error!("mpv: {e}");
-        }
-        if let Some(m) = &mpv {
-            m.set_bool("mute", settings.muted || selftest || std::env::var_os("REFRACTPLAYER_CAPTURE").is_some());
         }
         let hw = Arc::new(Mutex::new(None));
         {
             let (hw, ctx) = (hw.clone(), cc.egui_ctx.clone());
             std::thread::spawn(move || {
+                // test encodes on the GPU: keep them out of the way of start-up
+                std::thread::sleep(std::time::Duration::from_secs(4));
                 *hw.lock().unwrap() = Some(convert::detect_hw());
                 ctx.request_repaint();
             });
@@ -134,7 +167,10 @@ impl App {
             pan: (0.0, 0.0),
             rounded: false,
         };
-        if let Some(f) = file {
+        if let Some(f) = preloaded {
+            // already loading (paused) since before the window existed
+            app.opened(&cc.egui_ctx, f);
+        } else if let Some(f) = file {
             app.open(&cc.egui_ctx, f);
         }
         log::info!("window ready");
@@ -149,6 +185,12 @@ impl App {
         if let Err(e) = m.load(&path) {
             self.play_error = Some(e);
         }
+        self.opened(ctx, path);
+    }
+
+    /// Everything after a file was handed to mpv: play, reset zoom, title.
+    fn opened(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let Some(m) = &self.mpv else { return };
         m.set_bool("pause", false);
         self.zoom = 0.0;
         self.pan = (0.0, 0.0);

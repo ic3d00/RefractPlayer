@@ -32,8 +32,8 @@ struct FileLog(Mutex<std::fs::File>);
 impl log::Log for FileLog {
     fn enabled(&self, m: &log::Metadata) -> bool {
         let t = m.target();
-        let quiet = t.starts_with("wgpu") || t.starts_with("naga") || t.starts_with("eframe") || t.starts_with("egui");
-        m.level() <= if quiet { log::Level::Warn } else { log::Level::Info }
+        let quiet = std::env::var_os("REFRACTPLAYER_TRACE").is_none() && (t.starts_with("wgpu") || t.starts_with("naga") || t.starts_with("eframe") || t.starts_with("egui"));
+        m.level() <= if quiet { log::Level::Warn } else if std::env::var_os("REFRACTPLAYER_TRACE").is_some() { log::Level::Debug } else { log::Level::Info }
     }
     fn log(&self, r: &log::Record) {
         if self.enabled(r.metadata()) {
@@ -48,7 +48,7 @@ fn init_log() {
     if let Ok(f) = std::fs::File::create(data_dir().join("refractplayer.log")) {
         let logger: &'static FileLog = Box::leak(Box::new(FileLog(Mutex::new(f))));
         let _ = log::set_logger(logger);
-        log::set_max_level(log::LevelFilter::Info);
+        log::set_max_level(if std::env::var_os("REFRACTPLAYER_TRACE").is_some() { log::LevelFilter::Debug } else { log::LevelFilter::Info });
     }
 }
 
@@ -165,12 +165,18 @@ fn main() {
         wgpu_options: wgpu_options(),
         ..Default::default()
     };
+    // mpv opens the file while the window and the GPU interface start (the driver start-up alone
+    // is a few hundred ms); the picture is then ready when the window appears
+    let early = file.as_deref().and_then(|f| app::Early::start(f, selftest));
+    log::info!("t: run_native (early start: {})", early.is_some());
     let result = eframe::run_native(
         "RefractPlayer",
         options,
         Box::new(move |cc| {
+            log::info!("t: window + renderer created");
             style::install(&cc.egui_ctx);
-            Ok(Box::new(app::App::new(cc, file, selftest, glass)))
+            log::info!("t: fonts installed");
+            Ok(Box::new(app::App::new(cc, file, early, selftest, glass)))
         }),
     );
     if let Err(e) = result {

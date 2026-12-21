@@ -172,7 +172,8 @@ impl crate::Instance for super::Instance {
         adapters
             .into_iter()
             .filter_map(|raw| {
-                super::Adapter::expose(
+                let _t = std::time::Instant::now();
+                let r = super::Adapter::expose(
                     raw,
                     &self.library,
                     &self.device_factory,
@@ -182,7 +183,9 @@ impl crate::Instance for super::Instance {
                     self.compiler_container.clone(),
                     self.options.clone(),
                     self.telemetry,
-                )
+                );
+                log::debug!("expose adapter took {} ms", _t.elapsed().as_millis());
+                r
             })
             .collect()
     }

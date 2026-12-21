@@ -81,7 +81,7 @@ impl Deref for DxgiAdapter {
 }
 
 pub fn enumerate_adapters(factory: DxgiFactory) -> Vec<DxgiAdapter> {
-    let mut adapters = Vec::with_capacity(8);
+    let mut adapters: Vec<(DxgiAdapter, bool)> = Vec::with_capacity(8);
 
     for cur_index in 0.. {
         profiling::scope!("IDXGIFactory1::EnumAdapters1");
@@ -98,15 +98,25 @@ pub fn enumerate_adapters(factory: DxgiFactory) -> Vec<DxgiAdapter> {
             continue;
         }
 
-        if let Ok(adapter4) = adapter1.cast::<Dxgi::IDXGIAdapter4>() {
-            adapters.push(DxgiAdapter::Adapter4(adapter4));
+        let software = unsafe { adapter1.GetDesc1() }
+            .is_ok_and(|d| d.Flags & Dxgi::DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0);
+        let adapter = if let Ok(adapter4) = adapter1.cast::<Dxgi::IDXGIAdapter4>() {
+            DxgiAdapter::Adapter4(adapter4)
         } else {
             let adapter3 = adapter1.cast::<Dxgi::IDXGIAdapter3>().unwrap();
-            adapters.push(DxgiAdapter::Adapter3(adapter3));
-        }
+            DxgiAdapter::Adapter3(adapter3)
+        };
+        adapters.push((adapter, software));
     }
 
+    // RefractPlayer patch: creating a test device on the software rasterizer (WARP) costs a few
+    // hundred milliseconds at startup, so it is only offered when there is no real GPU.
+    let has_hardware = adapters.iter().any(|(_, software)| !software);
     adapters
+        .into_iter()
+        .filter(|(_, software)| !has_hardware || !software)
+        .map(|(adapter, _)| adapter)
+        .collect()
 }
 
 #[derive(Clone, Debug)]

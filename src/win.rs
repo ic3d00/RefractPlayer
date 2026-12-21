@@ -12,9 +12,10 @@ use windows::Win32::Graphics::Gdi::{GetStockObject, HBRUSH, BLACK_BRUSH};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, EnumChildWindows, RegisterClassW, SetWindowPos, ShowWindow, SW_HIDE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_DISABLED,
+    CreateWindowExW, DefWindowProcW, EnumChildWindows, GWL_EXSTYLE, GWL_STYLE, RegisterClassW, SetParent,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SW_HIDE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE, WINDOW_STYLE, WNDCLASSW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_DISABLED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::w;
 
@@ -32,7 +33,30 @@ extern "system" fn video_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> L
 
 impl VideoWindow {
     pub fn new(parent: isize) -> Option<Self> {
-        // SAFETY: registering a class and creating a child of our own top-level window.
+        Self::create(Some(parent))
+    }
+
+    /// A hidden, never-activated window to start mpv in before the main window exists (opening a
+    /// file then overlaps with the GPU driver start-up of the interface); `adopt` moves it in.
+    pub fn new_detached() -> Option<Self> {
+        Self::create(None)
+    }
+
+    /// Make a detached video window a child of `parent`.
+    pub fn adopt(&self, parent: isize) {
+        let h = HWND(self.hwnd as *mut _);
+        // SAFETY: restyling and re-parenting our own window into our own top-level window.
+        unsafe {
+            let _ = SetWindowLongPtrW(h, GWL_EXSTYLE, 0);
+            let _ = SetWindowLongPtrW(h, GWL_STYLE, (WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS).0 as isize);
+            let _ = SetParent(h, Some(HWND(parent as *mut _)));
+            let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+    }
+
+    fn create(parent: Option<isize>) -> Option<Self> {
+        // SAFETY: registering a class and creating a window of our own (a child of our own
+        // top-level window, or a hidden tool window that is adopted later).
         unsafe {
             let hinstance = GetModuleHandleW(None).ok()?;
             let class = WNDCLASSW {
@@ -43,16 +67,20 @@ impl VideoWindow {
                 ..Default::default()
             };
             RegisterClassW(&class);
+            let (ex, style): (WINDOW_EX_STYLE, WINDOW_STYLE) = match parent {
+                Some(_) => (WINDOW_EX_STYLE(0), WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS),
+                None => (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP | WS_DISABLED),
+            };
             let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                ex,
                 w!("RefractVideo"),
                 w!(""),
-                WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
+                style,
                 0,
                 0,
                 16,
                 16,
-                Some(HWND(parent as *mut _)),
+                parent.map(|p| HWND(p as *mut _)),
                 None,
                 Some(hinstance.into()),
                 None,
