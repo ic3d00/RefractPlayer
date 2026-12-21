@@ -241,6 +241,9 @@ impl App {
         } else if let Some(f) = file {
             app.open(&cc.egui_ctx, f);
         }
+        if std::env::args().any(|a| a == "--open-converter") {
+            app.open_converter();
+        }
         log::info!("window ready");
         app
     }
@@ -367,6 +370,8 @@ impl eframe::App for App {
         let t = crate::STARTED.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
         for (i, item) in spec.to_string_lossy().split(';').enumerate() {
             let Some((at, xy)) = item.split_once(':') else { continue };
+            // "z" before the point: one zoom step (Ctrl+scroll) toward it instead of a click
+            let (zoom, xy) = match xy.strip_prefix('z') { Some(r) => (true, r), None => (false, xy) };
             let Some((x, y)) = xy.split_once(',') else { continue };
             let (Ok(at), Ok(x), Ok(y)) = (at.parse::<f64>(), x.parse::<f32>(), y.parse::<f32>()) else { continue };
             if t >= at && i >= self.test_clicks_done {
@@ -374,6 +379,11 @@ impl eframe::App for App {
                 let pos = pos2(x, y);
                 let m = egui::Modifiers::NONE;
                 raw.events.push(egui::Event::PointerMoved(pos));
+                if zoom {
+                    raw.events.push(egui::Event::Zoom(1.25));
+                    self.test_clicks_done = i + 1;
+                    break;
+                }
                 raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: m });
                 raw.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: m });
                 log::info!("test click {i} at {x},{y}");
