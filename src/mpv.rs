@@ -13,9 +13,13 @@ const FMT_DOUBLE: c_int = 5;
 
 const EV_NONE: c_int = 0;
 const EV_SHUTDOWN: c_int = 1;
+const EV_COMMAND_REPLY: c_int = 5;
 const EV_END_FILE: c_int = 7;
 const EV_FILE_LOADED: c_int = 8;
 const EV_PROPERTY_CHANGE: c_int = 22;
+
+/// Marks the reply to a `sub-add`.
+const REPLY_SUB_ADD: u64 = 1000;
 
 /// Values the UI reads every frame. mpv pushes their changes as events, so reading them never
 /// waits on mpv (a synchronous read blocks while mpv is busy seeking or opening a file).
@@ -76,6 +80,7 @@ struct Api {
 
 pub enum Event {
     FileLoaded,
+    SubtitleAdded { ok: bool },
     /// playback of a file stopped; `error` holds mpv's reason when it could not be played
     EndFile { eof: bool, error: Option<String> },
 }
@@ -207,11 +212,20 @@ impl Mpv {
 
     /// Send a command without waiting for mpv to run it (seeks, pause): the UI never stalls.
     pub fn command_async(&self, args: &[&str]) {
+        self.command_tagged(0, args);
+    }
+
+    /// Load a subtitle file into the playing video and show it; `Event::SubtitleAdded` answers.
+    pub fn add_subtitle(&self, path: &Path) {
+        self.command_tagged(REPLY_SUB_ADD, &["sub-add", &path.to_string_lossy(), "select"]);
+    }
+
+    fn command_tagged(&self, tag: u64, args: &[&str]) {
         let owned: Vec<CString> = args.iter().map(|a| cstr(a)).collect();
         let mut ptrs: Vec<*const c_char> = owned.iter().map(|c| c.as_ptr()).collect();
         ptrs.push(std::ptr::null());
         // SAFETY: mpv copies the arguments before returning.
-        let rc = unsafe { (self.api.command_async)(self.handle, 0, ptrs.as_mut_ptr()) };
+        let rc = unsafe { (self.api.command_async)(self.handle, tag, ptrs.as_mut_ptr()) };
         if rc < 0 {
             log::warn!("mpv {}: {}", args.first().unwrap_or(&""), self.err(rc));
         }
@@ -298,6 +312,7 @@ impl Mpv {
             match ev.event_id {
                 EV_NONE | EV_SHUTDOWN => break,
                 EV_FILE_LOADED => out.push(Event::FileLoaded),
+                EV_COMMAND_REPLY if ev.reply_userdata == REPLY_SUB_ADD => out.push(Event::SubtitleAdded { ok: ev.error >= 0 }),
                 EV_PROPERTY_CHANGE if !ev.data.is_null() => {
                     // SAFETY: PROPERTY_CHANGE events carry an mpv_event_property.
                     let prop = unsafe { &*ev.data.cast::<RawProperty>() };

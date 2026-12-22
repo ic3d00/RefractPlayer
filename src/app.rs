@@ -18,6 +18,33 @@ pub const MEDIA_EXTS: &[&str] = &[
     "aac", "wma", "alac", "aiff", "ape", "mka", "gif",
 ];
 
+/// Subtitle files: these join the playing video instead of replacing it.
+const SUB_EXTS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "idx", "sup", "smi"];
+
+fn is_subtitle(p: &Path) -> bool {
+    p.extension().is_some_and(|e| SUB_EXTS.iter().any(|s| e.eq_ignore_ascii_case(s)))
+}
+
+const SPEED_STEP: f64 = 0.05;
+
+/// The next speed up or down, on the 0.05 grid.
+fn step_speed(v: f64, dir: f64) -> f64 {
+    (((v / SPEED_STEP).round() + dir) * SPEED_STEP).clamp(0.25, 4.0)
+}
+
+/// A file dropped by REFRACTPLAYER_TEST_CLICKS.
+#[derive(Debug)]
+struct TestDrop(PathBuf);
+
+impl egui::DroppedFile for TestDrop {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.0).map_err(|e| e.to_string())
+    }
+}
+
 const TITLE_H: f32 = 40.0;
 const BAR_H: f32 = 96.0;
 
@@ -29,6 +56,8 @@ struct Settings {
     looping: bool,
     on_top: bool,
     updates: bool,
+    smooth: bool,
+    speed: f64,
 }
 
 impl Settings {
@@ -47,14 +76,16 @@ impl Settings {
             looping: get("loop").is_some_and(|v| v == "true"),
             on_top: get("on_top").is_some_and(|v| v == "true"),
             updates: get("updates").is_none_or(|v| v != "false"),
+            smooth: get("smooth").is_some_and(|v| v == "true"),
+            speed: get("speed").and_then(|v| v.parse().ok()).filter(|v: &f64| v.is_finite()).unwrap_or(1.0).clamp(0.25, 4.0),
         }
     }
     fn save(&self) {
         let _ = std::fs::write(
             Self::path(),
             format!(
-                "volume={:.0}\nmuted={}\nhwdec={}\nresume={}\nloop={}\non_top={}\nupdates={}\n",
-                self.volume, self.muted, self.hwdec, self.resume, self.looping, self.on_top, self.updates
+                "volume={:.0}\nmuted={}\nhwdec={}\nresume={}\nloop={}\non_top={}\nupdates={}\nsmooth={}\nspeed={:.2}\n",
+                self.volume, self.muted, self.hwdec, self.resume, self.looping, self.on_top, self.updates, self.smooth, self.speed
             ),
         );
     }
@@ -115,6 +146,8 @@ pub struct App {
     /// the first update check waits until start-up is over
     update_checked: bool,
     update_failed_seen: bool,
+    /// subtitles dropped together with a video, added once it has loaded
+    pending_subs: Vec<PathBuf>,
 }
 
 /// mpv started before the main window: the hidden video window it draws into and the file it is
@@ -178,6 +211,10 @@ fn set_start(m: &mpv::Mpv, path: &Path, resume: bool) {
 fn apply_engine_settings(m: &mpv::Mpv, s: &Settings, selftest: bool) {
     let _ = m.command(&["set", "hwdec", if s.hwdec { "auto-safe" } else { "no" }]);
     let _ = selftest;
+    // smooth motion: frames follow the screen's refresh rate and blend where the two don't line up
+    let _ = m.command(&["set", "video-sync", if s.smooth { "display-resample" } else { "audio" }]);
+    let _ = m.command(&["set", "interpolation", if s.smooth { "yes" } else { "no" }]);
+    m.set_f64("speed", s.speed);
     let _ = m.command(&["set", "loop-file", if s.looping { "inf" } else { "no" }]);
 }
 
@@ -245,6 +282,7 @@ impl App {
             // tests never ask GitHub
             update_checked: selftest || std::env::var_os("REFRACTPLAYER_CAPTURE").is_some(),
             update_failed_seen: false,
+            pending_subs: Vec::new(),
         };
         cc.egui_ctx.request_repaint_after(std::time::Duration::from_secs(5));
         if app.settings.on_top {
@@ -263,7 +301,35 @@ impl App {
         app
     }
 
+    /// Add subtitles to the video, now or as soon as it has loaded.
+    fn add_subtitles(&mut self, now: f64, subs: Vec<PathBuf>) {
+        if self.file.is_none() || self.play_error.is_some() {
+            self.toast(now, "Open a video first, then add the subtitles");
+        } else if let (true, Some(m)) = (self.loaded, &self.mpv) {
+            for s in &subs {
+                log::info!("add subtitles {}", s.display());
+                m.add_subtitle(s);
+            }
+        } else {
+            self.pending_subs.extend(subs);
+        }
+    }
+
+    fn set_speed(&mut self, now: f64, v: f64) {
+        self.settings.speed = v;
+        if let Some(m) = &self.mpv {
+            m.set_f64("speed", v);
+        }
+        self.settings.save();
+        self.toast(now, format!("Speed {v:.2}x"));
+    }
+
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if is_subtitle(&path) {
+            self.add_subtitles(ctx.input(|i| i.time), vec![path]);
+            return;
+        }
+        self.pending_subs.clear();
         self.remember_position();
         let Some(m) = &self.mpv else { return };
         log::info!("open {}", path.display());
@@ -400,6 +466,22 @@ impl eframe::App for App {
         }
         for (i, item) in spec.to_string_lossy().split(';').enumerate() {
             let Some((at, xy)) = item.split_once(':') else { continue };
+            // "f" before a path drops that file, "k" before a key name presses it
+            if xy.starts_with(['f', 'k']) {
+                if at.parse::<f64>().is_ok_and(|at| t >= at) && i >= self.test_clicks_done {
+                    self.test_clicks_done = i + 1;
+                    if let Some(f) = xy.strip_prefix('f') {
+                        raw.dropped_files.push(Arc::new(TestDrop(PathBuf::from(f))));
+                    } else if let Some(key) = Key::from_name(&xy[1..]) {
+                        for pressed in [true, false] {
+                            raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE });
+                        }
+                    }
+                    log::info!("test input {i}: {xy}");
+                    break;
+                }
+                continue;
+            }
             // "z" before the point: one zoom step (Ctrl+scroll) toward it instead of a click
             let (zoom, xy) = match xy.strip_prefix('z') { Some(r) => (true, r), None => (false, xy) };
             // "d" before "x1,y1>x2,y2": drag between the two points
@@ -475,13 +557,18 @@ impl eframe::App for App {
 
         // ---------------------------------------------------------------- events
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        if let Some(p) = dropped.into_iter().next() {
+        let (subs, media): (Vec<PathBuf>, Vec<PathBuf>) = dropped.into_iter().partition(|p| is_subtitle(p));
+        if let Some(p) = media.into_iter().next() {
             if self.convert.open && self.convert.job.is_none() {
                 self.convert.source = Some(p);
             } else {
                 self.open(&ctx, p);
             }
         }
+        if !subs.is_empty() && !self.convert.open {
+            self.add_subtitles(now, subs);
+        }
+        let mut sub_result = None;
         if let Some(m) = &self.mpv {
             for ev in m.events() {
                 match ev {
@@ -490,6 +577,9 @@ impl eframe::App for App {
                         let _ = m.command(&["set", "start", "none"]);
                         self.loaded = true;
                         self.play_error = None;
+                        for s in self.pending_subs.drain(..) {
+                            m.add_subtitle(&s);
+                        }
                         let ms = crate::STARTED.get().map_or(0, |s| s.elapsed().as_millis());
                         log::info!("file loaded ({ms} ms after start, at {:.1}s)", m.get_f64("time-pos").unwrap_or(0.0));
                         if let Some(t) = &mut self.selftest {
@@ -502,8 +592,13 @@ impl eframe::App for App {
                         self.play_error = Some(e);
                     }
                     mpv::Event::EndFile { .. } => {}
+                    mpv::Event::SubtitleAdded { ok } => sub_result = Some(ok),
                 }
             }
+        }
+        if let Some(ok) = sub_result {
+            log::info!("subtitles added: {ok}");
+            self.toast(now, if ok { "Subtitles added" } else { "Could not read those subtitles" });
         }
         if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down() || !i.keys_down.is_empty()) {
             self.last_activity = now;
@@ -772,6 +867,15 @@ impl App {
         }
         if pressed(Key::S) && !ctrl {
             self.cycle_track(now, "sid");
+        }
+        // + and - too: [ and ] need AltGr on many European keyboards
+        let slower = pressed(Key::OpenBracket) || (!ctrl && pressed(Key::Minus));
+        let faster = pressed(Key::CloseBracket) || (!ctrl && (pressed(Key::Plus) || pressed(Key::Equals)));
+        if slower || faster {
+            self.set_speed(now, step_speed(self.settings.speed, if faster { 1.0 } else { -1.0 }));
+        }
+        if !ctrl && pressed(Key::Backspace) {
+            self.set_speed(now, 1.0);
         }
         if ctrl && (pressed(Key::Num0) || pressed(Key::Backspace)) {
             self.zoom = 0.0;
@@ -1053,6 +1157,25 @@ impl App {
         let r = Rect::from_center_size(pos2(x, y), vec2(36.0, 36.0));
         if icon_btn(ui, r, "shot", icon::CAMERA, 15.0, TEXT).on_hover_text("Snapshot to the Desktop (Ctrl+S)").clicked() {
             self.snapshot(now);
+        }
+
+        // speed: - 1.00x +, when there is room for it next to the middle buttons
+        if rect.width() >= 800.0 {
+            x += 50.0;
+            let speed = self.settings.speed;
+            let r = Rect::from_center_size(pos2(x, y), vec2(28.0, 28.0));
+            if text_btn(ui, r, "slower", "\u{2212}", DIM).on_hover_text("Slower ([ or -)").clicked() {
+                self.set_speed(now, step_speed(speed, -1.0));
+            }
+            let r = Rect::from_center_size(pos2(x + 38.0, y), vec2(44.0, 28.0));
+            let color = if (speed - 1.0).abs() < 0.001 { DIM } else { ACCENT };
+            if text_btn(ui, r, "speed", &format!("{speed:.2}x"), color).on_hover_text("Playback speed, click for normal (Backspace)").clicked() {
+                self.set_speed(now, 1.0);
+            }
+            let r = Rect::from_center_size(pos2(x + 76.0, y), vec2(28.0, 28.0));
+            if text_btn(ui, r, "faster", "+", DIM).on_hover_text("Faster (] or +)").clicked() {
+                self.set_speed(now, step_speed(speed, 1.0));
+            }
         }
 
         // right side: volume and full screen
@@ -1360,7 +1483,7 @@ impl App {
 
     fn settings_panel(&mut self, ui: &mut Ui, screen: Rect, now: f64) {
         let ctx = ui.ctx().clone();
-        let size = vec2(560.0_f32.min(screen.width() - 40.0), 590.0_f32.min(screen.height() - 40.0));
+        let size = vec2(560.0_f32.min(screen.width() - 40.0), 652.0_f32.min(screen.height() - 40.0));
         let card = Rect::from_center_size(screen.center(), size);
         let mut close = false;
         let mut toast: Option<String> = None;
@@ -1395,25 +1518,28 @@ impl App {
                 Install::Winget => "Asks GitHub once a day for a newer version. Installed with winget, so winget updates it.",
                 _ => "Asks GitHub once a day for a newer version. Nothing about you is sent.",
             };
-            let rows: [(&str, &str, bool); 6] = [
+            // rows move closer together in a low window
+            let step = ((card.height() - 218.0) / 7.0).clamp(46.0, 62.0);
+            let rows: [(&str, &str, bool); 7] = [
                 ("Glass window", glass_note, glass_on),
                 ("Hardware decoding", "Decode on the graphics card. Turn off if a video shows glitches.", self.settings.hwdec),
                 ("Resume where I left off", "Reopen a video at the spot where you stopped it.", self.settings.resume),
                 ("Loop", "Play the video again from the start when it ends.", self.settings.looping),
                 ("Always on top", "Keep the player above other windows.", self.settings.on_top),
                 ("Check for updates", update_note, self.settings.updates),
+                ("Smooth motion", "Times the video to your screen's refresh rate. Uses more of the graphics card.", self.settings.smooth),
             ];
             for (i, (title, note, on)) in rows.into_iter().enumerate() {
-                let row = Rect::from_min_max(pos2(left - 10.0, y), pos2(right + 10.0, y + 58.0));
+                let row = Rect::from_min_max(pos2(left - 10.0, y), pos2(right + 10.0, y + step - 4.0));
                 let resp = ui.interact(row, Id::new(("set-row", i)), Sense::click());
                 if resp.hovered() {
                     p.rect_filled(row, 10.0, Color32::from_white_alpha(10));
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
                 }
-                p.text(pos2(left, y + 19.0), Align2::LEFT_CENTER, title, style::bold_font(14.5), TEXT);
+                p.text(pos2(left, y + step / 2.0 - 12.0), Align2::LEFT_CENTER, title, style::bold_font(14.5), TEXT);
                 let g = p.layout(note.to_owned(), style::font(12.5), DIM, right - left - 70.0);
-                p.galley(pos2(left, y + 30.0), g, DIM);
-                toggle(&p, Rect::from_center_size(pos2(right - 20.0, y + 29.0), vec2(40.0, 22.0)), on);
+                p.galley(pos2(left, y + step / 2.0 - 1.0), g, DIM);
+                toggle(&p, Rect::from_center_size(pos2(right - 20.0, y + step / 2.0 - 2.0), vec2(40.0, 22.0)), on);
                 if resp.clicked() {
                     let on = !on;
                     match i {
@@ -1428,6 +1554,7 @@ impl App {
                         2 => self.settings.resume = on,
                         3 => self.settings.looping = on,
                         5 => self.settings.updates = on,
+                        6 => self.settings.smooth = on,
                         _ => {
                             self.settings.on_top = on;
                             let level = if on { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -1439,7 +1566,7 @@ impl App {
                     }
                     self.settings.save();
                 }
-                y += 62.0;
+                y += step;
             }
 
             // default player
@@ -1516,6 +1643,15 @@ impl App {
                     m.get_string("hwdec-current"),
                     m.get_string("audio-codec-name"),
                     self.glass.running()
+                );
+                log::info!(
+                    "selftest: speed {:?}, sync {:?}, interpolation {:?}, video {:?} fps, screen {:?} Hz, drawn {:?} fps",
+                    m.get_f64("speed"),
+                    m.get_string("video-sync"),
+                    m.get_string("interpolation"),
+                    m.get_f64("container-fps"),
+                    m.get_f64("display-fps"),
+                    m.get_f64("estimated-display-fps")
                 );
                 let shot = crate::data_dir().join("selftest.png");
                 let _ = std::fs::remove_file(&shot);
@@ -1687,3 +1823,26 @@ fn sibling(cur: &Path, dir: i32) -> Option<PathBuf> {
 
 #[allow(dead_code)]
 fn unused(_: Pos2) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speed_steps_stay_on_the_grid() {
+        let mut v = 1.0;
+        for _ in 0..3 {
+            v = step_speed(v, -1.0);
+        }
+        assert!((v - 0.85).abs() < 1e-9);
+        assert!((step_speed(4.0, 1.0) - 4.0).abs() < 1e-9);
+        assert!((step_speed(0.25, -1.0) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn subtitles_are_not_videos() {
+        assert!(is_subtitle(Path::new("a/Film.SRT")));
+        assert!(!is_subtitle(Path::new("a/Film.mkv")));
+        assert!(SUB_EXTS.iter().all(|s| !MEDIA_EXTS.contains(s)));
+    }
+}
