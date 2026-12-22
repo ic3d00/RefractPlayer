@@ -236,6 +236,8 @@ impl Mpv {
     }
 
     pub fn load(&self, path: &Path) -> Result<(), String> {
+        // the last file's end must not count for this one
+        self.seen.borrow_mut().remove("eof-reached");
         self.command(&["loadfile", &path.to_string_lossy(), "replace"])
     }
 

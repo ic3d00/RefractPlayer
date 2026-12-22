@@ -23,6 +23,7 @@ The gear in the title bar opens Settings:
 - **Hardware decoding**: decode on the graphics card (on by default). Turn it off if a video shows glitches.
 - **Resume where I left off**: reopens a video where you stopped it (on by default).
 - **Loop** and **Always on top**.
+- **Play the next file**: goes on to the next file in the folder when one ends (off by default).
 - **Smooth motion**: times the video to the refresh rate of your screen and blends frames where the two rates do not line up (off by default).
 - **Check for updates**: once a day RefractPlayer asks GitHub for the latest release (on by default). That request is the only one it makes, and nothing about you or your videos goes with it. When there is a new version, a button in the title bar downloads it, checks its SHA-256 against the one GitHub publishes and installs it; a restart finishes. A copy installed with winget leaves updates to `winget upgrade`.
 - **Set as default**: registers RefractPlayer with Windows for video and audio files and opens the Default apps page, where you click *Set default*. Windows does not let any program make itself the default without that click.
@@ -44,6 +45,7 @@ For installers and scripts: `RefractPlayer.exe --register` registers the file ty
 | A / S | next audio track / next subtitles |
 | [ / ] or - / + | slower / faster in steps of 0.05x |
 | Backspace | normal speed |
+| G / H | subtitles earlier / later by 0.1 s |
 | C | converter |
 | Ctrl+O | open a file |
 | Ctrl+S | snapshot to the Desktop |
@@ -52,7 +54,7 @@ For installers and scripts: `RefractPlayer.exe --register` registers the file ty
 
 Playback speed is also in the control bar, and it is remembered. The pitch of the sound stays the same.
 
-Drop a subtitle file (SRT, ASS, VTT and others) on a playing video to add it.
+Drop a subtitle file (SRT, ASS, VTT and others) on a playing video to add it. The subtitle button opens a small panel with track, size and delay.
 
 ## Running it
 

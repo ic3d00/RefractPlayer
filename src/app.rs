@@ -47,6 +47,7 @@ impl egui::DroppedFile for TestDrop {
 
 const TITLE_H: f32 = 40.0;
 const BAR_H: f32 = 96.0;
+const SUBS_H: f32 = 172.0;
 
 struct Settings {
     volume: f64,
@@ -58,6 +59,9 @@ struct Settings {
     updates: bool,
     smooth: bool,
     speed: f64,
+    /// go on to the next file in the folder when one ends
+    autoplay: bool,
+    sub_scale: f64,
 }
 
 impl Settings {
@@ -78,14 +82,16 @@ impl Settings {
             updates: get("updates").is_none_or(|v| v != "false"),
             smooth: get("smooth").is_some_and(|v| v == "true"),
             speed: get("speed").and_then(|v| v.parse().ok()).filter(|v: &f64| v.is_finite()).unwrap_or(1.0).clamp(0.25, 4.0),
+            autoplay: get("autoplay").is_some_and(|v| v == "true"),
+            sub_scale: get("sub_scale").and_then(|v| v.parse().ok()).filter(|v: &f64| v.is_finite()).unwrap_or(1.0).clamp(0.5, 3.0),
         }
     }
     fn save(&self) {
         let _ = std::fs::write(
             Self::path(),
             format!(
-                "volume={:.0}\nmuted={}\nhwdec={}\nresume={}\nloop={}\non_top={}\nupdates={}\nsmooth={}\nspeed={:.2}\n",
-                self.volume, self.muted, self.hwdec, self.resume, self.looping, self.on_top, self.updates, self.smooth, self.speed
+                "volume={:.0}\nmuted={}\nhwdec={}\nresume={}\nloop={}\non_top={}\nupdates={}\nsmooth={}\nspeed={:.2}\nautoplay={}\nsub_scale={:.1}\n",
+                self.volume, self.muted, self.hwdec, self.resume, self.looping, self.on_top, self.updates, self.smooth, self.speed, self.autoplay, self.sub_scale
             ),
         );
     }
@@ -148,6 +154,12 @@ pub struct App {
     update_failed_seen: bool,
     /// subtitles dropped together with a video, added once it has loaded
     pending_subs: Vec<PathBuf>,
+    /// the subtitle panel above the control bar
+    subs_open: bool,
+    /// seconds the subtitles run late (per file)
+    sub_delay: f64,
+    /// the current file was seen playing, so its end counts for autoplay
+    end_armed: bool,
 }
 
 /// mpv started before the main window: the hidden video window it draws into and the file it is
@@ -215,6 +227,7 @@ fn apply_engine_settings(m: &mpv::Mpv, s: &Settings, selftest: bool) {
     let _ = m.command(&["set", "video-sync", if s.smooth { "display-resample" } else { "audio" }]);
     let _ = m.command(&["set", "interpolation", if s.smooth { "yes" } else { "no" }]);
     m.set_f64("speed", s.speed);
+    m.set_f64("sub-scale", s.sub_scale);
     let _ = m.command(&["set", "loop-file", if s.looping { "inf" } else { "no" }]);
 }
 
@@ -283,6 +296,9 @@ impl App {
             update_checked: selftest || std::env::var_os("REFRACTPLAYER_CAPTURE").is_some(),
             update_failed_seen: false,
             pending_subs: Vec::new(),
+            subs_open: false,
+            sub_delay: 0.0,
+            end_armed: false,
         };
         cc.egui_ctx.request_repaint_after(std::time::Duration::from_secs(5));
         if app.settings.on_top {
@@ -313,6 +329,23 @@ impl App {
         } else {
             self.pending_subs.extend(subs);
         }
+    }
+
+    fn set_sub_delay(&mut self, now: f64, v: f64) {
+        // whole tenths, so repeated steps never drift
+        self.sub_delay = (v * 10.0).round() / 10.0;
+        if let Some(m) = &self.mpv {
+            m.set_f64("sub-delay", self.sub_delay);
+        }
+        self.toast(now, format!("Subtitle delay {}", fmt_delay(self.sub_delay)));
+    }
+
+    fn set_sub_scale(&mut self, v: f64) {
+        self.settings.sub_scale = ((v * 10.0).round() / 10.0).clamp(0.5, 3.0);
+        if let Some(m) = &self.mpv {
+            m.set_f64("sub-scale", self.settings.sub_scale);
+        }
+        self.settings.save();
     }
 
     fn set_speed(&mut self, now: f64, v: f64) {
@@ -351,6 +384,9 @@ impl App {
         m.set_f64("video-zoom", 0.0);
         m.set_f64("video-pan-x", 0.0);
         m.set_f64("video-pan-y", 0.0);
+        self.sub_delay = 0.0;
+        m.set_f64("sub-delay", 0.0);
+        self.end_armed = false;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         ctx.send_viewport_cmd(ViewportCommand::Title(format!("{name} - RefractPlayer")));
         self.file = Some(path);
@@ -523,6 +559,64 @@ impl eframe::App for App {
         if self.glass.layered() { [0.0; 4] } else { egui::Rgba::from(BG).to_array() }
     }
 
+    /// Also runs while the window is minimized and `ui` does not, so playback goes on to the next file.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+        let mut sub_result = None;
+        if let Some(m) = &self.mpv {
+            for ev in m.events() {
+                match ev {
+                    mpv::Event::FileLoaded => {
+                        // the resume point applies to this file only (and not to loop restarts)
+                        let _ = m.command(&["set", "start", "none"]);
+                        self.loaded = true;
+                        self.play_error = None;
+                        for s in self.pending_subs.drain(..) {
+                            m.add_subtitle(&s);
+                        }
+                        let ms = crate::STARTED.get().map_or(0, |s| s.elapsed().as_millis());
+                        log::info!("file loaded ({ms} ms after start, at {:.1}s)", m.get_f64("time-pos").unwrap_or(0.0));
+                        if let Some(t) = &mut self.selftest {
+                            t.loaded_at = Some(Instant::now());
+                        }
+                    }
+                    mpv::Event::EndFile { error: Some(e), .. } => {
+                        log::warn!("could not play: {e}");
+                        self.loaded = false;
+                        self.play_error = Some(e);
+                    }
+                    mpv::Event::EndFile { .. } => {}
+                    mpv::Event::SubtitleAdded { ok } => sub_result = Some(ok),
+                }
+            }
+        }
+        if let Some(ok) = sub_result {
+            log::info!("subtitles added: {ok}");
+            self.toast(now, if ok { "Subtitles added" } else { "Could not read those subtitles" });
+        }
+        if !self.loaded {
+            return;
+        }
+        let Some(m) = &self.mpv else { return };
+        let (pos, dur) = (m.get_f64("time-pos").unwrap_or(0.0), m.get_f64("duration").unwrap_or(0.0));
+        if !m.get_bool("eof-reached").unwrap_or(false) {
+            self.end_armed = true;
+            if self.settings.autoplay {
+                // mpv pauses at the end, and a paused window stops drawing: keep looking near it
+                if dur > 0.0 && pos > dur - 1.5 {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                } else if !m.get_bool("pause").unwrap_or(true) {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(1000));
+                }
+            }
+        } else if self.end_armed && self.seek_drag.is_none() {
+            self.end_armed = false;
+            if self.settings.autoplay && !self.settings.looping && !self.convert.open && self.selftest.is_none() {
+                self.step_file(ctx, 1);
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let now = ctx.input(|i| i.time);
@@ -568,38 +662,6 @@ impl eframe::App for App {
         if !subs.is_empty() && !self.convert.open {
             self.add_subtitles(now, subs);
         }
-        let mut sub_result = None;
-        if let Some(m) = &self.mpv {
-            for ev in m.events() {
-                match ev {
-                    mpv::Event::FileLoaded => {
-                        // the resume point applies to this file only (and not to loop restarts)
-                        let _ = m.command(&["set", "start", "none"]);
-                        self.loaded = true;
-                        self.play_error = None;
-                        for s in self.pending_subs.drain(..) {
-                            m.add_subtitle(&s);
-                        }
-                        let ms = crate::STARTED.get().map_or(0, |s| s.elapsed().as_millis());
-                        log::info!("file loaded ({ms} ms after start, at {:.1}s)", m.get_f64("time-pos").unwrap_or(0.0));
-                        if let Some(t) = &mut self.selftest {
-                            t.loaded_at = Some(Instant::now());
-                        }
-                    }
-                    mpv::Event::EndFile { error: Some(e), .. } => {
-                        log::warn!("could not play: {e}");
-                        self.loaded = false;
-                        self.play_error = Some(e);
-                    }
-                    mpv::Event::EndFile { .. } => {}
-                    mpv::Event::SubtitleAdded { ok } => sub_result = Some(ok),
-                }
-            }
-        }
-        if let Some(ok) = sub_result {
-            log::info!("subtitles added: {ok}");
-            self.toast(now, if ok { "Subtitles added" } else { "Could not read those subtitles" });
-        }
         if ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down() || !i.keys_down.is_empty()) {
             self.last_activity = now;
         }
@@ -622,7 +684,9 @@ impl eframe::App for App {
         let screen = ctx.content_rect();
         let ppp = ctx.pixels_per_point();
         let modal = self.convert.open || self.settings_open;
-        let controls_shown = !fullscreen || paused || now - self.last_activity < 2.5 || modal;
+        let controls_shown = !fullscreen || paused || now - self.last_activity < 2.5 || modal || self.subs_open;
+        // a click beside the subtitle panel only closes it
+        let popup = self.subs_open;
         let middle = if fullscreen {
             screen
         } else {
@@ -639,6 +703,12 @@ impl eframe::App for App {
             } else if fullscreen && controls_shown {
                 video_rect = video_rect.map(|r| {
                     let area = Rect::from_min_max(pos2(screen.left(), screen.top() + TITLE_H), pos2(screen.right(), screen.bottom() - BAR_H));
+                    snap(fit(area, r.width(), r.height()), ppp)
+                });
+            }
+            if popup && !modal {
+                video_rect = video_rect.map(|r| {
+                    let area = Rect::from_min_max(middle.min, pos2(middle.right(), screen.bottom() - BAR_H - SUBS_H - 12.0));
                     snap(fit(area, r.width(), r.height()), ppp)
                 });
             }
@@ -674,13 +744,13 @@ impl eframe::App for App {
         // ---------------------------------------------------------------- middle
         let mid = ui.interact(middle, Id::new("middle"), Sense::click_and_drag());
         if self.loaded {
-            if mid.clicked() && !modal {
+            if mid.clicked() && !modal && !popup {
                 self.toggle_pause();
             }
             if mid.double_clicked() {
                 ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!fullscreen));
             }
-        } else if mid.clicked() && !modal {
+        } else if mid.clicked() && !modal && !popup {
             if let Some(p) = Self::pick_file() {
                 self.open(&ctx, p);
             }
@@ -737,6 +807,13 @@ impl eframe::App for App {
 
         if self.convert.open {
             self.convert_panel(ui, screen, now, dur);
+        }
+        if self.subs_open {
+            if modal {
+                self.subs_open = false;
+            } else {
+                self.subs_panel(ui, screen, now);
+            }
         }
         if self.settings_open {
             self.settings_panel(ui, screen, now);
@@ -810,7 +887,9 @@ impl App {
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
         let ctrl = ctx.input(|i| i.modifiers.ctrl);
         if pressed(Key::Escape) {
-            if self.settings_open {
+            if self.subs_open {
+                self.subs_open = false;
+            } else if self.settings_open {
                 self.settings_open = false;
             } else if self.convert.open && self.convert.job.as_ref().is_none_or(|j| !matches!(j.status(), Status::Running { .. })) {
                 self.convert.open = false;
@@ -867,6 +946,9 @@ impl App {
         }
         if pressed(Key::S) && !ctrl {
             self.cycle_track(now, "sid");
+        }
+        if pressed(Key::G) || pressed(Key::H) {
+            self.set_sub_delay(now, self.sub_delay + if pressed(Key::H) { 0.1 } else { -0.1 });
         }
         // + and - too: [ and ] need AltGr on many European keyboards
         let slower = pressed(Key::OpenBracket) || (!ctrl && pressed(Key::Minus));
@@ -1150,8 +1232,8 @@ impl App {
         }
         x += 42.0;
         let r = Rect::from_center_size(pos2(x, y), vec2(36.0, 36.0));
-        if icon_btn(ui, r, "subs", icon::SUBTITLES, 15.0, TEXT).on_hover_text("Next subtitles (S)").clicked() {
-            self.cycle_track(now, "sid");
+        if icon_btn(ui, r, "subs", icon::SUBTITLES, 15.0, TEXT).on_hover_text("Subtitles").clicked() {
+            self.subs_open = !self.subs_open;
         }
         x += 42.0;
         let r = Rect::from_center_size(pos2(x, y), vec2(36.0, 36.0));
@@ -1220,6 +1302,66 @@ impl App {
             if wheel != 0.0 {
                 self.set_volume(self.settings.volume + f64::from(wheel) / 12.0);
             }
+        }
+    }
+
+    /// Subtitles: track, size, delay, add a file. Sits above its button in the control bar.
+    fn subs_panel(&mut self, ui: &mut Ui, screen: Rect, now: f64) {
+        let ctx = ui.ctx().clone();
+        let card = Rect::from_min_size(pos2(screen.left() + 12.0, screen.bottom() - BAR_H - SUBS_H - 4.0), vec2(270.0, SUBS_H));
+        egui::Area::new(Id::new("subs-panel")).order(egui::Order::Foreground).fixed_pos(card.min).show(&ctx, |ui| {
+            let p = ui.painter().clone();
+            ui.interact(card, Id::new("subs-block"), Sense::click_and_drag());
+            p.rect_filled(card, 12.0, Color32::from_rgba_unmultiplied(0x12, 0x16, 0x22, 246));
+            p.rect_stroke(card, 12.0, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
+            let (left, right) = (card.left() + 16.0, card.right() - 14.0);
+            let mut y = card.top() + 28.0;
+            p.text(pos2(left, y), Align2::LEFT_CENTER, "Track", style::font(13.5), TEXT);
+            let r = Rect::from_min_max(pos2(right - 116.0, y - 14.0), pos2(right, y + 14.0));
+            if pill(ui, r, "sub-next", icon::SUBTITLES, "Next (S)", false).clicked() {
+                self.cycle_track(now, "sid");
+            }
+            // - value +: the value itself resets
+            let mut stepper = |y: f32, id: &str, label: &str, value: &str, normal: bool| -> Option<i32> {
+                p.text(pos2(left, y), Align2::LEFT_CENTER, label, style::font(13.5), TEXT);
+                let at = |x: f32, w: f32| Rect::from_center_size(pos2(x, y), vec2(w, 28.0));
+                let mut hit = None;
+                if text_btn(ui, at(right - 102.0, 28.0), &format!("{id}-less"), "\u{2212}", DIM).clicked() {
+                    hit = Some(-1);
+                }
+                if text_btn(ui, at(right - 58.0, 56.0), &format!("{id}-value"), value, if normal { DIM } else { ACCENT }).on_hover_text("Click to reset").clicked() {
+                    hit = Some(0);
+                }
+                if text_btn(ui, at(right - 14.0, 28.0), &format!("{id}-more"), "+", DIM).clicked() {
+                    hit = Some(1);
+                }
+                hit
+            };
+            y += 38.0;
+            let scale = self.settings.sub_scale;
+            let size_hit = stepper(y, "sub-size", "Size", &format!("{:.0}%", scale * 100.0), (scale - 1.0).abs() < 0.01);
+            y += 38.0;
+            let delay = self.sub_delay;
+            let delay_hit = stepper(y, "sub-delay", "Delay (G / H)", &fmt_delay(delay), delay.abs() < 0.01);
+            if let Some(d) = size_hit {
+                self.set_sub_scale(if d == 0 { 1.0 } else { scale + f64::from(d) * 0.1 });
+            }
+            if let Some(d) = delay_hit {
+                self.set_sub_delay(now, if d == 0 { 0.0 } else { delay + f64::from(d) * 0.1 });
+            }
+            y += 40.0;
+            let r = Rect::from_min_max(pos2(left, y - 15.0), pos2(right, y + 15.0));
+            if pill(ui, r, "sub-add", icon::OPEN, "Add a subtitle file", false).clicked() {
+                if let Some(f) = rfd::FileDialog::new().add_filter("Subtitles", SUB_EXTS).pick_file() {
+                    self.add_subtitles(now, vec![f]);
+                }
+            }
+        });
+        // a press anywhere else closes it (its own button toggles)
+        let button = Rect::from_center_size(pos2(screen.left() + 76.0, screen.bottom() - BAR_H + 64.0), vec2(36.0, 36.0));
+        let outside = ctx.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|q| !card.contains(q) && !button.contains(q)));
+        if outside {
+            self.subs_open = false;
         }
     }
 
@@ -1483,7 +1625,7 @@ impl App {
 
     fn settings_panel(&mut self, ui: &mut Ui, screen: Rect, now: f64) {
         let ctx = ui.ctx().clone();
-        let size = vec2(560.0_f32.min(screen.width() - 40.0), 652.0_f32.min(screen.height() - 40.0));
+        let size = vec2(560.0_f32.min(screen.width() - 40.0), 714.0_f32.min(screen.height() - 40.0));
         let card = Rect::from_center_size(screen.center(), size);
         let mut close = false;
         let mut toast: Option<String> = None;
@@ -1519,12 +1661,13 @@ impl App {
                 _ => "Asks GitHub once a day for a newer version. Nothing about you is sent.",
             };
             // rows move closer together in a low window
-            let step = ((card.height() - 218.0) / 7.0).clamp(46.0, 62.0);
-            let rows: [(&str, &str, bool); 7] = [
+            let step = ((card.height() - 218.0) / 8.0).clamp(42.0, 62.0);
+            let rows: [(&str, &str, bool); 8] = [
                 ("Glass window", glass_note, glass_on),
                 ("Hardware decoding", "Decode on the graphics card. Turn off if a video shows glitches.", self.settings.hwdec),
                 ("Resume where I left off", "Reopen a video at the spot where you stopped it.", self.settings.resume),
                 ("Loop", "Play the video again from the start when it ends.", self.settings.looping),
+                ("Play the next file", "Go on to the next file in the folder when one ends.", self.settings.autoplay),
                 ("Always on top", "Keep the player above other windows.", self.settings.on_top),
                 ("Check for updates", update_note, self.settings.updates),
                 ("Smooth motion", "Times the video to your screen's refresh rate. Uses more of the graphics card.", self.settings.smooth),
@@ -1553,8 +1696,9 @@ impl App {
                         1 => self.settings.hwdec = on,
                         2 => self.settings.resume = on,
                         3 => self.settings.looping = on,
-                        5 => self.settings.updates = on,
-                        6 => self.settings.smooth = on,
+                        4 => self.settings.autoplay = on,
+                        6 => self.settings.updates = on,
+                        7 => self.settings.smooth = on,
                         _ => {
                             self.settings.on_top = on;
                             let level = if on { egui::WindowLevel::AlwaysOnTop } else { egui::WindowLevel::Normal };
@@ -1671,6 +1815,10 @@ impl App {
 }
 
 // ---------------------------------------------------------------- helpers
+
+fn fmt_delay(v: f64) -> String {
+    if v.abs() < 0.05 { "0.0 s".into() } else { format!("{v:+.1} s") }
+}
 
 fn fmt_time(t: f64) -> String {
     let t = t.max(0.0) as u64;
@@ -1815,7 +1963,7 @@ fn sibling(cur: &Path, dir: i32) -> Option<PathBuf> {
             p.extension().and_then(|e| e.to_str()).is_some_and(|e| MEDIA_EXTS.contains(&e.to_ascii_lowercase().as_str()))
         })
         .collect();
-    files.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()));
+    files.sort_by(|a, b| win::compare_names(a.file_name().unwrap_or_default(), b.file_name().unwrap_or_default()));
     let i = files.iter().position(|p| p == cur)?;
     let j = i as i64 + i64::from(dir);
     (0..files.len() as i64).contains(&j).then(|| files[j as usize].clone())
@@ -1837,6 +1985,13 @@ mod tests {
         assert!((v - 0.85).abs() < 1e-9);
         assert!((step_speed(4.0, 1.0) - 4.0).abs() < 1e-9);
         assert!((step_speed(0.25, -1.0) - 0.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn episode_10_comes_after_episode_2() {
+        let mut v = ["Episode 10.mkv", "episode 2.mkv", "Episode 1.mkv"];
+        v.sort_by(|a, b| win::compare_names(a.as_ref(), b.as_ref()));
+        assert_eq!(v, ["Episode 1.mkv", "episode 2.mkv", "Episode 10.mkv"]);
     }
 
     #[test]

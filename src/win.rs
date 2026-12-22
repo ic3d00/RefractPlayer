@@ -207,3 +207,13 @@ pub fn pump_messages() {
         }
     }
 }
+
+/// File names in Explorer's order: numbers by value, so "Episode 2" comes before "Episode 10".
+pub fn compare_names(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> std::cmp::Ordering {
+    use std::os::windows::ffi::OsStrExt;
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (wa, wb) = (wide(a), wide(b));
+    // SAFETY: both strings are null-terminated and outlive the call.
+    let r = unsafe { windows::Win32::UI::Shell::StrCmpLogicalW(windows::core::PCWSTR(wa.as_ptr()), windows::core::PCWSTR(wb.as_ptr())) };
+    r.cmp(&0).then_with(|| a.cmp(b))
+}
